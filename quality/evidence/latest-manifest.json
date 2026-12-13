@@ -1,16 +1,16 @@
 {
   "schema_version": "1.0",
   "repository": "rioriost/edi-framework",
-  "git_commit": "3ae440a12bf9742ddb25f30701d50b76cc3dbd81",
+  "git_commit": "29a65dc341d45ef333e8e4bf3335e21a767818dd",
   "git_tree_dirty": true,
-  "generated_at": "2026-12-12T01:45:27Z",
+  "generated_at": "2026-12-13T23:29:44Z",
   "mode": "pr",
   "tool_versions": {
     "python": "3.15.3",
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25) (Homebrew)",
     "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05) (Homebrew)",
     "clippy": "clippy 0.1.100",
-    "lean": "Lean (version 4.15.0, arm64-apple-darwin23.6.0, commit 11651562caae, Release)"
+    "lean": "Lean (version 4.19.0, arm64-apple-darwin23.6.0, commit 6caaee842e94, Release)"
   },
   "gate_results": [
     {

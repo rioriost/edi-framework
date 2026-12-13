@@ -617,7 +617,7 @@ def build_evidence_manifest(
         "rustc": _cmd_stdout(["rustc", "--version"], root),
         "cargo": _cmd_stdout(["cargo", "--version"], root),
         "clippy": _cmd_stdout(["cargo", "clippy", "--version"], root),
-        "lean": _cmd_stdout(["lean", "--version"], root),
+        "lean": _cmd_stdout(["lean", "--version"], root / "spec" / "lean"),
     }
 
     artifacts: list[dict[str, Any]] = []

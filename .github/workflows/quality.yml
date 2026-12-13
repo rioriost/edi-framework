@@ -77,11 +77,15 @@ jobs:
       - name: Install elan and verify Lean 4 specifications
         run: |
           set -euo pipefail
-          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          TOOLCHAIN="$(tr -d '[:space:]' < spec/lean/lean-toolchain)"
+          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain "$TOOLCHAIN"
           export PATH="$HOME/.elan/bin:$PATH"
-          lean --version
-          lean spec/lean/LocalOrder.lean
-          lean spec/lean/LocalLedger.lean
+          (
+            cd spec/lean
+            lean --version
+            lean LocalOrder.lean
+            lean LocalLedger.lean
+          )
 
   nightly-deep-verification:
     name: Nightly Deep Verification (Fuzz, Audit & Mutation)

@@ -53,8 +53,12 @@ cargo test --locked --all-features
 
 echo "==> [3/5] Lean 4 formal specification typecheck gate"
 if command -v lean >/dev/null 2>&1; then
-  lean spec/lean/LocalOrder.lean
-  lean spec/lean/LocalLedger.lean
+  (
+    cd spec/lean
+    lean --version
+    lean LocalOrder.lean
+    lean LocalLedger.lean
+  )
   echo "Lean 4 formal proofs verified: spec/lean/LocalOrder.lean, spec/lean/LocalLedger.lean"
 else
   echo "lean binary not found on PATH; skipping direct Lean typecheck (covered by formal-lean-spec-gate in CI)"
