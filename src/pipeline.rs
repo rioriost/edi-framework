@@ -1,3 +1,4 @@
+use crate::p4_protocol::{self, As2Mdn, P4Error, VerifiedAs2Envelope};
 use crate::{BrokerDelivery, BrokerReceiver, ConsumeOutcome, OutboxMessage, RawStore, domain, raw};
 use postgres::{Client, Config, NoTls, Transaction};
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,8 @@ impl Tenant {
 pub enum Error {
     #[error(transparent)]
     InvalidOrder(#[from] domain::DomainError),
+    #[error(transparent)]
+    InvalidInterchange(#[from] P4Error),
     #[error("invalid operation input")]
     InvalidInput,
     #[error("the operation is not authorized for this tenant")]
@@ -172,24 +175,56 @@ impl Session {
         bytes: &[u8],
     ) -> Result<Receipt, Error> {
         let order = domain::parse_order(bytes)?;
-        let hash = raw::digest(bytes);
-        store.store(self.tenant, &hash, bytes)?;
+        self.receive_order_with_store(store, bytes, &order.message_key, &raw::digest(bytes))
+    }
+
+    /// Returns a positive unsigned disposition only after the exact wire bytes and
+    /// the tenant-scoped receipt have committed. A quarantined conflict has no positive MDN.
+    pub fn receive_verified_as2(
+        &mut self,
+        store: &(impl RawStore + ?Sized),
+        envelope: &VerifiedAs2Envelope<'_>,
+    ) -> Result<(Receipt, Option<As2Mdn>), Error> {
+        self.ensure_tenant(envelope.tenant())?;
+        if envelope.agreement_id() != "order-v1" {
+            return Err(Error::InvalidInput);
+        }
+        let receipt = self.receive_order_with_store(
+            store,
+            envelope.raw_wire_bytes(),
+            &envelope.order().message_key,
+            envelope.wire_sha256(),
+        )?;
+        Ok((
+            receipt,
+            (receipt != Receipt::Quarantined).then(|| envelope.committed_disposition()),
+        ))
+    }
+
+    fn receive_order_with_store(
+        &mut self,
+        store: &(impl RawStore + ?Sized),
+        bytes: &[u8],
+        message_key: &str,
+        hash: &str,
+    ) -> Result<Receipt, Error> {
+        store.store(self.tenant, hash, bytes)?;
         let tenant = self.tenant.role();
         let mut tx = self.tx()?;
         let inserted = tx.execute(
             "INSERT INTO edi.inbox (tenant_id, agreement_id, message_key, raw_hash)
              VALUES ($1, 'order-v1', $2, $3) ON CONFLICT DO NOTHING",
-            &[&tenant, &order.message_key, &hash],
+            &[&tenant, &message_key, &hash],
         )?;
         let result = if inserted == 1 {
-            audit(&mut tx, tenant, &order.message_key, "received")?;
+            audit(&mut tx, tenant, message_key, "received")?;
             Receipt::Stored
         } else {
             let existing: String = tx
                 .query_one(
                     "SELECT raw_hash FROM edi.inbox
                      WHERE tenant_id=$1 AND agreement_id='order-v1' AND message_key=$2",
-                    &[&tenant, &order.message_key],
+                    &[&tenant, &message_key],
                 )?
                 .get(0);
             if existing == hash {
@@ -198,7 +233,7 @@ impl Session {
                 tx.execute(
                     "INSERT INTO edi.dedup_conflict (tenant_id, agreement_id, message_key, observed_hash)
                      VALUES ($1, 'order-v1', $2, $3) ON CONFLICT DO NOTHING",
-                    &[&tenant, &order.message_key, &hash],
+                    &[&tenant, &message_key, &hash],
                 )?;
                 Receipt::Quarantined
             }
@@ -261,7 +296,10 @@ impl Session {
         if bytes.len() > domain::MAX_ENVELOPE_BYTES || raw::digest(&bytes) != claim.hash {
             return Err(Error::RawMismatch);
         }
-        let order = domain::parse_order(&bytes)?;
+        let order = match p4_protocol::interchange_format(&bytes) {
+            Some(parse) => parse(&bytes)?,
+            None => domain::parse_order(&bytes)?,
+        };
         if order.message_key != claim.key {
             return Err(Error::RawMismatch);
         }

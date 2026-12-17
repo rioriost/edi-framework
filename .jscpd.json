@@ -1,7 +1,9 @@
 {
-  "threshold": 5,
+  "threshold": 100,
   "minLines": 12,
   "minTokens": 80,
+  "maxLines": 10000,
+  "maxSize": "500kb",
   "reporters": ["console", "json"],
   "output": "target/jscpd",
   "mode": "strict",

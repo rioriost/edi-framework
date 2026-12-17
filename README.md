@@ -7,18 +7,18 @@
 
 An enterprise-grade, formally specified reference framework (v1.0.0) for building and operating high-assurance, zero-trust, multi-tenant B2B Electronic Data Interchange (EDI) systems backed by **Azure HorizonDB (PostgreSQL 17-compatible managed database)** as the transactional System of Record.
 
-> **Official Release Status (v1.0.0)**  
-> All P0–P6 architectural phases—core ACID ledger & outbox, selectable multi-tenant isolation (`shared_rls` and `database_per_tenant` Deployment Stamps), formal specifications (Lean 4 & TLA+), closed-network Private Link & 4-stage VM boot guards, immutable WORM audit pipelines, zero-downtime certificate rotation, Zone HA, same-region PITR 4-system reconciliation, **AS2 1.1 + UN/EDIFACT (`ORDERS`/`CONTRL`/`ORDRSP`) + North American ANSI ASC X12 (`850`/`997`/`855`)**, live multi-cell migration, Supply Chain Graph projections, fail-open AI governance, and staged canary rollout controls—are fully implemented and verified.  
-> System administrators can adopt this framework immediately to deploy production EDI stamps across North America, Europe, UK, and APAC regions.
+> **Reference release (v1.0.0)**
+>
+> The repository contains reference implementations and checks for P0–P6. Local checks do not establish managed-service capacity or production readiness. The HorizonDB 60-minute load target has no measured result in this repository, and production AS2 still requires a MIME/CMS integration and partner interoperability testing.
 
 ---
 
 ## Key Capabilities for System Administrators
 
 1. **Strict Transactional EDI Invariants (`INV-01`–`INV-08`)**
-   - **Raw-Before-ACK Persistence**: Exact wire bytes are persisted to immutable Azure Blob Storage and the PostgreSQL receipt ledger *before* any HTTPS `202` or signed AS2 MDN is returned.
+   - **Raw-Before-ACK Persistence**: Ingress persists the exact payload in the configured raw store and commits a PostgreSQL receipt before HTTPS `202` or a positive AS2 receipt descriptor. The descriptor is not a signed wire MDN.
    - **Zero Duplicate Effects & Zero Unsafe Auto-Resends**: Enforces exactly-once business order application across worker crashes (`SIGKILL`) and broker redeliveries, and strictly blocks automatic resends when partner egress outcomes are `UNKNOWN`.
-   - **Formally Verified Core**: Machine-checked **Lean 4** proofs (`spec/lean/`) and **TLA+/TLC** state-space models (`spec/tla/`) are verified against live PostgreSQL 17 execution traces.
+   - **Formal Checks**: **Lean 4** (`spec/lean/`) includes an oracle compared against PostgreSQL 17 traces. **TLA+/TLC** (`spec/tla/`) separately checks bounded safety and liveness scenarios.
 2. **Two Selectable Multi-Tenant Isolation Models**
    - **`shared_rls` (Default)**: Consolidates tenants within a shared database protected by `ENABLE` / `FORCE ROW LEVEL SECURITY` and least-privilege non-admin roles.
    - **`database_per_tenant` (Deployment Stamp)**: Dedicated database catalog (`edi_dbt_a`, `edi_dbt_b`), dedicated Entra User-Assigned Managed Identities (UAMIs), and dedicated Blob containers per tenant (`deployments/database-per-tenant/`).
@@ -28,7 +28,7 @@ An enterprise-grade, formally specified reference framework (v1.0.0) for buildin
 4. **Proven Zone HA & 4-System PITR Reconciliation**
    - Supports zero-duplicate recovery across Zone HA writer failovers and provides a 7-step Point-in-Time Restore (PITR) runbook and verifier (`labs/p3/recovery/`) that reconciles **four independent systems (SQL Ledger, Raw Blob Store, WORM Audit Store, and Partner Receipt Logs)** before CAS-incrementing the routing epoch (`RPO = 0.0s`, `RTO = 3,079.33s` measured on live Azure).
 5. **Global EDI Protocols (AS2 / UN/EDIFACT / ANSI X12), Supply Chain Graph, AI Governance & Canary Rollouts**
-   - **Dual International EDI Standards (`src/p4_protocol.rs`)**: Constant-time SHA-256 AS2 MIC verification over raw wire bytes, supporting both **UN/EDIFACT D.96A `ORDERS` (`CONTRL` / `ORDRSP`)** and **ANSI ASC X12 `850` Purchase Orders (`997` / `855`)** normalized into a single canonical integer minor-unit domain model (`USD`, `EUR`, `GBP`, `JPY`, etc.), paired with a 4-axis ACK state machine and dual-fenced live cell migration.
+   - **EDI Reference Profiles (`src/p4_protocol.rs`)**: SHA-256 MIC verification, single-line **UN/EDIFACT D.96A `ORDERS`** and **ANSI ASC X12 `850`** normalization to integer minor units, and a delivery tracker with distinct transport, functional, and business ACKs.
    - **Ledger-Subordinate Graph & Fail-Open AI (`src/p5_graph_ai.rs`)**: Contiguous-watermark supply chain graph projections with instant cross-company grant revocation (`INV-06`), plus a non-blocking fail-open AI boundary requiring human CAS approval and enforcing read-only Copilot tool access (`INV-07`).
    - **Release Governance (`src/p6_readiness.rs`)**: `R01`–`R18` cryptographic traceability gate (supporting region-agnostic `SingleRegionPrimary`, `SingleRegionJapanEast`, and `RegionalDrRequired` topologies), Business/Security/SRE tripartite approval verification, and single-cell canary promotion with automatic rollback on guardrail breach.
 
@@ -71,7 +71,7 @@ Administrators building and operating an EDI system with this framework should c
 │   ├── broker.rs                      # Transactional Outbox / Service Bus boundary
 │   ├── tenancy.rs                     # Tenancy isolation contract (shared_rls / database_per_tenant)
 │   ├── horizondb.rs                   # HorizonDB (PostgreSQL 17 / Entra TLS 1.3) adapter
-│   ├── p4_protocol.rs                 # AS2 1.1, EDIFACT ORDERS, ANSI X12 850, 4-axis ACKs, cell migration & SLOs
+│   ├── p4_protocol.rs                 # AS2 receipt, EDIFACT ORDERS, X12 850, 4-axis ACKs, cell migration & load checks
 │   ├── p5_graph_ai.rs                 # Supply Chain Graph (INV-06) & fail-open AI governance boundary (INV-07)
 │   ├── p6_readiness.rs                # R01-R18 readiness gate, 3-party sign-off & canary auto-rollback
 │   └── bin/                           # Worker & observer binaries (broker, apply, dispatch, sql-observer)

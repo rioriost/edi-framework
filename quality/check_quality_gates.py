@@ -15,19 +15,19 @@ from __future__ import annotations
 
 import argparse
 import ast
-from datetime import date
+from datetime import UTC, date, datetime
+import os
 import pathlib
 import re
 import subprocess
 import sys
-from typing import Any
+from typing import Any, TypedDict
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from quality.shared_helpers import (  # noqa: E402
-    atomic_write_json,
     loads_strict_json,
     require_non_empty_str,
     sha256_hex,
@@ -38,6 +38,19 @@ SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
 UTC_ISO_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 ISO_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+TRACEABILITY = pathlib.Path("quality/invariants-traceability.json")
+TRACE_GATES = {
+    "rust_tests", "lean_proofs", "postgres_trace", "postgres_recovery", "postgres_tenancy",
+    "tlc_safety", "tlc_liveness", "tlc_no_settlement",
+}
+
+
+class GateResult(TypedDict):
+    gate_id: str
+    command: list[str]
+    status: str
+    summary: str
+    log_sha256: str
 
 
 def iter_python_files(root: pathlib.Path) -> list[pathlib.Path]:
@@ -357,7 +370,7 @@ def validate_evidence_manifest_dict(manifest: dict[str, Any], root: pathlib.Path
     if extra:
         errors.append(f"evidence manifest has unexpected keys: {sorted(extra)}")
 
-    if manifest["schema_version"] != "1.0":
+    if manifest["schema_version"] != "2.0":
         errors.append(f"invalid schema_version: {manifest['schema_version']!r}")
     if manifest["repository"] != "rioriost/edi-framework":
         errors.append(f"invalid repository: {manifest['repository']!r}")
@@ -372,11 +385,30 @@ def validate_evidence_manifest_dict(manifest: dict[str, Any], root: pathlib.Path
     if manifest["mode"] not in {"pr", "nightly"}:
         errors.append(f"invalid mode: {manifest['mode']!r}")
 
-    expected_invs = [f"INV-0{i}" for i in range(1, 9)]
-    if sorted(manifest.get("invariants_verified", [])) != expected_invs:
-        errors.append(
-            f"invariants_verified must cover INV-01..INV-08; got {manifest.get('invariants_verified')!r}"
-        )
+    results = manifest["gate_results"]
+    if not isinstance(results, list):
+        errors.append("gate_results must be a list")
+    else:
+        ids = set()
+        for result in results:
+            if (
+                not isinstance(result, dict)
+                or set(result) != {"gate_id", "command", "status", "summary", "log_sha256"}
+                or result.get("status") not in {"passed", "failed", "skipped"}
+                or not isinstance(result.get("gate_id"), str)
+                or not isinstance(result.get("command"), list)
+                or not result["command"]
+                or not all(isinstance(arg, str) for arg in result["command"])
+                or not SHA64_RE.fullmatch(str(result.get("log_sha256")))
+                or result["gate_id"] in ids
+            ):
+                errors.append(f"invalid or duplicate gate result: {result!r}")
+            else:
+                ids.add(result["gate_id"])
+        if not errors and manifest["invariants_verified"] != verified_invariants(
+            root, results, manifest["git_tree_dirty"]
+        ):
+            errors.append("invariants_verified does not match successful execution evidence")
 
     artifacts = manifest.get("artifacts", [])
     if not isinstance(artifacts, list) or not artifacts:
@@ -473,11 +505,34 @@ def check_clone_disposition_and_independence(root: pathlib.Path) -> list[str]:
     if not dispositions:
         errors.append("clone-disposition.json must contain non-empty clone_dispositions")
 
+    components = data.get("component_classifications", [])
+    if not components:
+        errors.append("clone-disposition.json must classify components")
+    independent = []
+    today = datetime.now(UTC).date()
+    for component in components:
+        component_path = root / component["path"]
+        if not component_path.exists() or not component_path.resolve().is_relative_to(root.resolve()):
+            errors.append(f"missing or invalid classified component: {component['path']}")
+        elif component["role"] == "independent_verifier":
+            independent.append(component_path)
+
+    seen = set()
     for entry in dispositions:
         cid = entry.get("cluster_id", "<unknown>")
+        if cid in seen:
+            errors.append(f"duplicate clone cluster {cid}")
+        seen.add(cid)
         disp = entry.get("disposition")
         if disp not in {"consolidated", "intentional_independent", "deferred"}:
             errors.append(f"cluster {cid}: invalid disposition {disp!r}")
+        locations = entry.get("locations", [])
+        if len(locations) < 2 or len(set(locations)) != len(locations):
+            errors.append(f"cluster {cid}: expected at least two distinct locations")
+        for location in locations:
+            candidate = root / location
+            if not candidate.is_file() or not candidate.resolve().is_relative_to(root.resolve()):
+                errors.append(f"cluster {cid}: missing or invalid location {location}")
         try:
             require_non_empty_str(entry, "rationale")
             review_by = require_non_empty_str(entry, "review_by")
@@ -485,32 +540,31 @@ def check_clone_disposition_and_independence(root: pathlib.Path) -> list[str]:
                 errors.append(f"cluster {cid}: review_by {review_by!r} must be YYYY-MM-DD")
             else:
                 y, m, d = (int(part) for part in review_by.split("-"))
-                if date(y, m, d) < date(2026, 4, 20):
+                if date(y, m, d) < today:
                     errors.append(f"cluster {cid}: review_by {review_by} is expired")
         except ValueError as exc:
             errors.append(str(exc))
 
-    # Verifier independence check: independent_verifier Python files under labs/, exercises/, deployments/
-    # must never import from `quality.shared_helpers` if they are oracle verifiers, and must never import from `src`.
-    for folder in ("labs", "exercises", "deployments"):
-        folder_path = root / folder
-        if not folder_path.exists():
-            continue
-        for py_path in iter_python_files(folder_path):
+    for component_path in independent:
+        candidates = iter_python_files(component_path) if component_path.is_dir() else [component_path]
+        for py_path in candidates:
+            if py_path.suffix != ".py":
+                continue
             rel = py_path.relative_to(root).as_posix()
             tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=rel)
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        if alias.name == "src" or alias.name.startswith("src."):
-                            errors.append(
-                                f"{rel}:{node.lineno}: independent verifier must not import product module `{alias.name}`"
-                            )
+                    modules = [alias.name for alias in node.names]
                 elif isinstance(node, ast.ImportFrom) and node.module:
-                    if node.module == "src" or node.module.startswith("src."):
+                    modules = [node.module, *(f"{node.module}.{alias.name}" for alias in node.names)]
+                else:
+                    continue
+                for module in modules:
+                    if module == "src" or module.startswith("src.") or module == "quality.shared_helpers":
                         errors.append(
-                            f"{rel}:{node.lineno}: independent verifier must not import from product module `{node.module}`"
+                            f"{rel}:{node.lineno}: independent verifier must not import `{module}`"
                         )
+                        break
     return errors
 
 
@@ -521,28 +575,44 @@ def check_clone_disposition_and_independence(root: pathlib.Path) -> list[str]:
 
 def check_invariants_traceability(root: pathlib.Path) -> list[str]:
     errors: list[str] = []
-    trace_path = root / "quality" / "invariants-traceability.json"
+    trace_path = root / TRACEABILITY
     if not trace_path.is_file():
         return ["quality/invariants-traceability.json is missing"]
 
     data = loads_strict_json(trace_path.read_text(encoding="utf-8"))
+    if data.get("design") != "docs/horizondb-edi-design.md":
+        errors.append("traceability must cite the canonical design")
     invariants = data.get("invariants", [])
     seen_inv: set[str] = set()
     for inv in invariants:
         inv_id = inv.get("id", "")
+        if inv_id in seen_inv:
+            errors.append(f"duplicate invariant {inv_id}")
         seen_inv.add(inv_id)
+        groups = inv.get("evidence_gates", [])
+        if not groups or not set(groups) <= TRACE_GATES:
+            errors.append(f"{inv_id}: missing or unknown evidence gates {groups}")
         for list_key in (
             "formal_specs",
             "rust_implementations",
-            "rust_tests",
             "sql_and_verifiers",
         ):
             paths = inv.get(list_key, [])
-            if not paths:
+            if list_key == "rust_implementations" and not paths:
                 errors.append(f"{inv_id}: `{list_key}` must not be empty")
             for rel_path in paths:
                 if not (root / rel_path).is_file():
                     errors.append(f"{inv_id}: traced path `{rel_path}` does not exist")
+        cases = inv.get("test_cases", [])
+        if not cases:
+            errors.append(f"{inv_id}: test_cases must name an executable test")
+        for case in cases:
+            path, separator, function = case.partition("::")
+            test_path = root / path
+            if not separator or not function or not test_path.is_file() or not re.search(
+                rf"\bfn\s+{re.escape(function)}\s*\(", test_path.read_text(encoding="utf-8")
+            ):
+                errors.append(f"{inv_id}: cannot locate test `{case}`")
 
     expected_inv = {f"INV-0{i}" for i in range(1, 9)}
     if seen_inv != expected_inv:
@@ -554,7 +624,11 @@ def check_invariants_traceability(root: pathlib.Path) -> list[str]:
     seen_reqs: set[str] = set()
     for req in reqs:
         req_id = req.get("id", "")
+        if req_id in seen_reqs:
+            errors.append(f"duplicate requirement {req_id}")
         seen_reqs.add(req_id)
+        if not req.get("invariants") or not set(req["invariants"]) <= expected_inv:
+            errors.append(f"{req_id}: missing or unknown invariant")
         for key in ("implementation", "test"):
             rel_path = req.get(key, "")
             if not rel_path or not (root / rel_path).is_file():
@@ -601,16 +675,26 @@ def _cmd_stdout(cmd: list[str], cwd: pathlib.Path) -> str:
             text=True,
         )
         return res.stdout.strip().splitlines()[0] if res.stdout.strip() else "unknown"
-    except Exception:
+    except (OSError, subprocess.CalledProcessError):
         return "unavailable"
 
 
+def verified_invariants(root: pathlib.Path, results: list[GateResult], dirty: bool) -> list[str]:
+    if dirty:
+        return []
+    passed = {result["gate_id"] for result in results if result["status"] == "passed"}
+    trace = loads_strict_json((root / TRACEABILITY).read_bytes())
+    return sorted(
+        inv["id"] for inv in trace["invariants"]
+        if inv.get("evidence_gates") and set(inv["evidence_gates"]) <= passed
+    )
+
+
 def build_evidence_manifest(
-    root: pathlib.Path, mode: str, gate_results: list[dict[str, str]]
+    root: pathlib.Path, mode: str, gate_results: list[GateResult],
 ) -> dict[str, Any]:
-    git_commit = _cmd_stdout(["git", "rev-parse", "HEAD"], root)
-    status_out = _cmd_stdout(["git", "status", "--porcelain"], root)
-    git_tree_dirty = bool(status_out and status_out != "unavailable")
+    git_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    git_tree_dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=root))
 
     tool_versions = {
         "python": sys.version.split()[0],
@@ -618,7 +702,20 @@ def build_evidence_manifest(
         "cargo": _cmd_stdout(["cargo", "--version"], root),
         "clippy": _cmd_stdout(["cargo", "clippy", "--version"], root),
         "lean": _cmd_stdout(["lean", "--version"], root / "spec" / "lean"),
+        "ruff": _cmd_stdout(["ruff", "--version"], root),
+        "jscpd": _cmd_stdout(["jscpd", "--version"], root),
+        "cargo-fuzz": _cmd_stdout(["cargo", "fuzz", "--version"], root),
     }
+    if mode == "nightly":
+        pg_bin = os.environ.get("PG_BIN")
+        postgres = str(pathlib.Path(pg_bin) / "postgres") if pg_bin else "postgres"
+        tool_versions.update({
+            "cargo-deny": _cmd_stdout(["cargo", "deny", "--version"], root),
+            "cargo-mutants": _cmd_stdout(["cargo", "mutants", "--version"], root),
+            "pyright": _cmd_stdout(["pyright", "--version"], root),
+            "postgres": _cmd_stdout([postgres, "--version"], root),
+            "java": _cmd_stdout(["java", "-version"], root),
+        })
 
     artifacts: list[dict[str, Any]] = []
     for rel_path, role in TRACKED_EVIDENCE_ARTIFACTS:
@@ -634,7 +731,7 @@ def build_evidence_manifest(
         )
 
     return {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "repository": "rioriost/edi-framework",
         "git_commit": git_commit,
         "git_tree_dirty": git_tree_dirty,
@@ -642,12 +739,12 @@ def build_evidence_manifest(
         "mode": mode,
         "tool_versions": tool_versions,
         "gate_results": gate_results,
-        "invariants_verified": [f"INV-0{i}" for i in range(1, 9)],
+        "invariants_verified": verified_invariants(root, gate_results, git_tree_dirty),
         "artifacts": artifacts,
     }
 
 
-def run_all_gates(root: pathlib.Path, mode: str = "pr", write_manifest: bool = True) -> int:
+def run_static_gates(root: pathlib.Path) -> int:
     checks = [
         ("rule1_tautological_assertions", check_rule1_tautological_assertions),
         ("rule2_silent_exception_swallowing", check_rule2_silent_exceptions),
@@ -658,40 +755,15 @@ def run_all_gates(root: pathlib.Path, mode: str = "pr", write_manifest: bool = T
         ("phase04_invariants_traceability", check_invariants_traceability),
     ]
 
-    gate_results: list[dict[str, str]] = []
     all_errors: list[str] = []
 
     for gate_id, fn in checks:
         errs = fn(root)
         if errs:
-            gate_results.append(
-                {
-                    "gate_id": gate_id,
-                    "status": "failed",
-                    "summary": f"{len(errs)} violation(s) found",
-                }
-            )
+            print(f"GATE {gate_id}: FAILED ({len(errs)} violation(s) found)")
             all_errors.extend(f"[{gate_id}] {e}" for e in errs)
         else:
-            gate_results.append(
-                {
-                    "gate_id": gate_id,
-                    "status": "passed",
-                    "summary": "0 violations",
-                }
-            )
-
-    manifest = build_evidence_manifest(root, mode=mode, gate_results=gate_results)
-    manifest_errors = validate_evidence_manifest_dict(manifest, root)
-    if manifest_errors:
-        all_errors.extend(f"[evidence_manifest_schema] {e}" for e in manifest_errors)
-
-    if write_manifest and not all_errors:
-        out_path = root / "quality" / "evidence" / "latest-manifest.json"
-        atomic_write_json(out_path, manifest)
-
-    for res in gate_results:
-        print(f"GATE {res['gate_id']}: {res['status'].upper()} ({res['summary']})")
+            print(f"GATE {gate_id}: PASSED (0 violations)")
 
     if all_errors:
         print("\nQuality gate violations detected:", file=sys.stderr)
@@ -699,29 +771,13 @@ def run_all_gates(root: pathlib.Path, mode: str = "pr", write_manifest: bool = T
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    print("All quality gates passed.")
+    print("All static quality gates passed.")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run EDI Framework quality gates.")
-    parser.add_argument(
-        "--mode",
-        choices=("pr", "nightly"),
-        default="pr",
-        help="Execution mode recorded in evidence manifest.",
-    )
-    parser.add_argument(
-        "--no-write-manifest",
-        action="store_true",
-        help="Do not write quality/evidence/latest-manifest.json.",
-    )
-    args = parser.parse_args(argv)
-    return run_all_gates(
-        REPO_ROOT,
-        mode=args.mode,
-        write_manifest=not args.no_write_manifest,
-    )
+    argparse.ArgumentParser(description="Run EDI Framework static quality gates.").parse_args(argv)
+    return run_static_gates(REPO_ROOT)
 
 
 if __name__ == "__main__":

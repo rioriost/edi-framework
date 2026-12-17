@@ -721,15 +721,12 @@ fn p4_as2_edifact_and_p5_graph_ai_pipeline_integrates_with_postgres_ledger() {
         raw_wire_bytes: &wire,
     };
 
-    let (verified, mdn) =
-        verify_as2_and_parse_edifact(&agreements, &req).expect("valid AS2 + EDIFACT");
-    assert_eq!(verified.tenant, Tenant::A);
-    assert_eq!(verified.order.total_minor, 10_000);
-    assert_eq!(mdn.disposition, MdnDisposition::Processed);
-    assert!(mdn.durable_receipt_committed);
+    let verified = verify_as2_and_parse_edifact(&agreements, &req).expect("valid AS2 + EDIFACT");
+    assert_eq!(verified.tenant(), Tenant::A);
+    assert_eq!(verified.order().total_minor, 10_000);
 
     // Cell control plane routes Tenant::A at epoch 1 and fences stale epochs after migration.
-    let mut cp = CellControlPlane::new(agreements);
+    let mut cp = CellControlPlane::new(agreements.clone());
     cp.register_tenant_cell(Tenant::A, "cell-01", 1).unwrap();
     let (routed_tenant, cell_id, epoch) = cp.resolve_route_for_agreement("order-v1").unwrap();
     assert_eq!(
@@ -767,19 +764,53 @@ fn p4_as2_edifact_and_p5_graph_ai_pipeline_integrates_with_postgres_ledger() {
         Err(P5Error::ForbiddenCopilotToolAction)
     );
 
-    // Persist verified canonical order through the real PostgreSQL 17 transactional pipeline.
-    let mut worker_a = lab.runtime(verified.tenant);
-    let canonical_bytes = serde_json::to_vec(&json!({
-        "message_key": verified.order.message_key,
-        "order_id": verified.order.order_id,
-        "quantity": verified.order.quantity,
-        "unit_price_minor": verified.order.unit_price_minor,
-        "currency": verified.order.currency,
-    }))
+    use edi_local::RawStore;
+    let mut worker_a = lab.runtime(verified.tenant());
+    let unavailable_store = tempfile::NamedTempFile::new_in(lab.raw.path()).unwrap();
+    assert!(matches!(
+        worker_a.receive_verified_as2(unavailable_store.path(), &verified),
+        Err(edi_local::Error::Storage(_))
+    ));
+    assert!(worker_a.claim("p4p5-msg-1", LEASE).unwrap().is_none());
+    assert!(matches!(
+        lab.runtime(Tenant::B)
+            .receive_verified_as2(lab.raw.path(), &verified),
+        Err(edi_local::Error::WrongTenant)
+    ));
+
+    let (receipt, mdn) = worker_a
+        .receive_verified_as2(lab.raw.path(), &verified)
+        .unwrap();
+    assert_eq!(receipt, Receipt::Stored);
+    let mdn = mdn.unwrap();
+    assert_eq!(mdn.disposition, MdnDisposition::Processed);
+    assert!(mdn.durable_receipt_committed);
+    assert_eq!(mdn.computed_mic_sha256, claimed_mic);
+    assert_eq!(lab.raw.path().load(Tenant::A, &claimed_mic).unwrap(), wire);
+    let (duplicate, duplicate_mdn) = worker_a
+        .receive_verified_as2(lab.raw.path(), &verified)
+        .unwrap();
+    assert_eq!(duplicate, Receipt::Duplicate);
+    assert_eq!(duplicate_mdn, Some(mdn));
+
+    // Different wire bytes for the same logical message are quarantined, not acknowledged.
+    let mut conflicting_wire = wire.clone();
+    conflicting_wire.push(b' ');
+    let conflicting_mic = compute_mic_sha256(&conflicting_wire);
+    let conflict = verify_as2_and_parse_edifact(
+        &agreements,
+        &As2InboundRequest {
+            raw_wire_bytes: &conflicting_wire,
+            claimed_mic_sha256: &conflicting_mic,
+            ..req
+        },
+    )
     .unwrap();
     assert_eq!(
-        worker_a.receive(lab.raw.path(), &canonical_bytes).unwrap(),
-        Receipt::Stored
+        worker_a
+            .receive_verified_as2(lab.raw.path(), &conflict)
+            .unwrap(),
+        (Receipt::Quarantined, None)
     );
     let claim = worker_a.claim("p4p5-msg-1", LEASE).unwrap().unwrap();
     assert!(worker_a.apply(lab.raw.path(), &claim).unwrap());
@@ -794,7 +825,9 @@ fn p4_as2_edifact_and_p5_graph_ai_pipeline_integrates_with_postgres_ledger() {
     // Track 4 separate ACK dimensions in P4 without conflating transport MDN, CONTRL, and ORDRSP.
     let mut ack_tracker =
         MultiAxisDeliveryTracker::new(Tenant::A, "order-v1", "p4p5-msg-1", "deliv-p4p5-1", false);
-    ack_tracker.record_ack(AckAxis::TransportMdn, true).unwrap();
+    ack_tracker
+        .record_ack(AckAxis::TransportMdn(ack_tracker.transport_attempt()), true)
+        .unwrap();
     ack_tracker
         .record_ack(AckAxis::FunctionalContrl, true)
         .unwrap();

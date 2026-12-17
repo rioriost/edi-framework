@@ -8,36 +8,41 @@
 
 ## 4.1 国際プロトコル（AS2 / UN/EDIFACT / ANSI X12）・4 軸 ACK・マルチセル運用（P4: `src/p4_protocol.rs`）
 
-### 1. AS2 1.1、UN/EDIFACT D.96A `ORDERS`、および北米標準 ANSI ASC X12 `850` アダプタ
+### 1. AS2 受領境界、UN/EDIFACT D.96A `ORDERS`、ANSI ASC X12 `850`
 - **生バイト列に対する MIC（Message Integrity Check）照合**:
-  - `verify_as2_and_parse_edifact`、`verify_as2_and_parse_x12_850`、およびフォーマット自動判別機能を持つ `verify_as2_and_parse_order` は、正規化前の**ワイヤー上の正確なバイト列**に対して SHA-256 MIC を定数時間比較し、署名付き MDN（Message Disposition Notification）を生成します。
+  - `verify_as2_and_parse_*` は認証済みアダプターから渡された情報と `PartnerAgreement` を照合し、正規化前の**ペイロード原本**の SHA-256 MIC を定数時間比較します。成功時は検証済み封筒のみ返します。
   - パートナーヘッダに含まれる未認証のテナントヒント（`unauthenticated_tenant_hint`）は信頼せず、必ずサーバー側の認証済み契約（`PartnerAgreement`）からテナントを決定します。
+  - `Session::receive_verified_as2` は現行の `order-v1` の範囲で、原本の永続化と DB 受領コミット後にのみ未署名の肯定 MDN 情報を返します。同一原本の再受信は再受領扱い、同一キーの異なる原本は隔離します。MIME/CMS での認証・署名・ワイヤー MDN の生成は外部アダプターの責務で、ここには実装されていません。
 - **UN/EDIFACT D.96A `ORDERS` および ANSI ASC X12 `850`（Purchase Order）の双方向サポート**:
   - **UN/EDIFACT D.96A `ORDERS`**（`parse_edifact_orders` / `format_edifact_orders`）: `UNB`, `UNH`, `BGM`, `CUX`, `QTY`, `PRI`, `UNT`, `UNZ` の各セグメントとトレーラ件数を厳密に検査します。
-  - **ANSI ASC X12 `850`（004010/005010）**（`parse_x12_850` / `format_x12_850`）: 北米サプライチェーンで標準的に用いられる `ISA`, `GS*PO`, `ST*850`, `BEG`, `CUR`, `PO1`, `CTT`, `SE`, `GE`, `IEA` の 10 セグメントと管理番号（Control Number）を検証します。
-  - いずれの規格も浮動小数点を使用せず、整数マイナー単位の同一 canonical `domain::Order`（`JPY`, `USD`, `EUR`, `GBP` 等）へ正規化されます。
+  - **ANSI ASC X12 `850`（004010/005010）**: 単一明細・単一トランザクションの限定プロファイルです。固定 106 バイトの ISA と ISA/GS/ST のバージョン・対応するトレーラを検査します。`format_x12_850_with_envelope` では ISA の交換 ID・管理番号と GS のアプリケーション ID・管理番号を別々に指定できます。
+  - どちらも整数マイナー単位の `domain::Order` に正規化します。X12 の PO1 単価は通貨の主要単位の十進数として読み取り、端数は丸めません。
 
 ### 2. 4 軸分離 ACK 状態機械（`MultiAxisDeliveryTracker`）
 EDI 運用において「HTTP 202 や AS2 MDN が返ったこと」と「相手先 ERP で受注が確定したこと」を混同しないよう、以下の 4 軸を独立して追跡します。
-1. **トランスポート受領 ACK**（`AckAxis::TransportMdn`: HTTPS `202 Accepted` / AS2 Signed MDN）
+1. **トランスポート受領 ACK**（`AckAxis::TransportMdn(attempt)`）
 2. **構文・機能 ACK**（`AckAxis::FunctionalContrl`: EDIFACT `CONTRL` / `AckAxis::FunctionalX12_997`: ANSI X12 `997`/`999`）
 3. **業務 ACK**（`AckAxis::BusinessOrdrsp`: EDIFACT `ORDRSP` / `AckAxis::BusinessX12_855`: ANSI X12 `855` Purchase Order Acknowledgment）
 4. **配送状態**（`DeliveryAxisState`）
 
-- 構文 ACK が `Rejected` の注文に対して業務 ACK `Accepted` を記録しようとした場合や、トランスポート ACK のみで業務確定とみなす遷移は `AckTransitionError` として拒否されます。
+- 再キューでは送信世代を変えず、`start_retry()` で進めます。旧世代の遅延 MDN を新しい試行に適用しません。再送開始前に肯定の MDN や下流 ACK を受け取れば再送を止めます。
 
-### 3. マルチセル移行フェンス（`CellRouter`）とテナント公平スケジューリング
-テナントを別セルへ無停止・無重複で移行する際は、`CellRouter` の 4 段階状態機械に従います。
-1. `Active`（通常稼働）
-2. `Draining`（新規書込を停止し、仕掛り中の配送完了を待機）
-3. `Fenced`（旧セルの DB 書込フェンスと外部 Egress フェンスの双方を確立し、最終差分コピーの SHA-256 一致を確認）
-4. `Switched`（CAS によりルーティング Epoch を `+1` 更新し、移行先セルでの受付・送信を解放）
+### 3. マルチセル移行と受付制限
+`CellControlPlane` は送信元の DB 書込・外部送信の双方のフェンスと差分のダイジェストを確認してから、ルーティング世代を更新します。`FairTenantScheduler` はテナント別の時間窓クォータと 20 KiB 上限を適用する受付制御で、配送順序や p99 は保証しません。
 
-また、セル内のワーカーは `FairTenantScheduler`（優先度・テナント別バースト上限付き Weighted Round-Robin）により、特定テナントの大量送信が他テナントの p99 レイテンシを悪化させるのを防ぎます。
+### 4. R12 負荷試験と証跡
+`cargo run --locked --bin edi-check-capacity < observation.json` は `evaluate_capacity_benchmark` の判定を実行し、不足・不合格なら非ゼロで終了します。入力は同一の一意な取引集合を集計した JSON です。
 
-### 4. 容量・SLO 評価器（`evaluate_capacity_and_slo`）
-- 標準ベンチマーク条件（20 KiB ペイロード、ピーク 2,000 msg/s、60 分持続、p99 受付 ≤ 500 ms・内部処理 ≤ 5,000 ms、セル間インバランス ≤ 15%）を自動判定します。
-- **重要**: 単発の負荷試験合格をもって「月次可用性 SLO 99.95% 達成」と誤認させないよう、`monthly_slo_requires_rolling_window_review: true` フラグが強制されます。月次 SLO は実運用期間の SLI とエラーバジェット消費率で審査してください。
+| キー | 測定内容 |
+| --- | --- |
+| `offered_per_second` | 連続した秒ごとの投入件数（空の秒は 0）。3,600 秒以上、各秒 2,000 件以上。再送は新規投入に数えない。 |
+| `payload_bytes` | 原本ペイロードのバイト長 → 件数。全件 20,480 バイト。 |
+| `ingress_ms` / `processing_ms` | ゲートウェイ受付から永続受領まで（取引先ネットワークを除く）／永続受領から内部コミットまでの各ミリ秒 → 件数。p99 はそれぞれ 500 ms・5,000 ms 以下。 |
+| `completed_by_cell` | セル名 → 内部処理完了件数。稼働セルは完了 0 件でも含める。複数セルで平均完了件数からの各セルの偏差が 15% 以下。 |
+
+各ヒストグラム・セルの件数は投入総数と一致させ、測定環境・UTC 時間窓・元の集計ログ・コミット SHA を併記してください。評価器は入力の整合性を検査しますが、実測データであることは証明しません。`summarize_capacity_samples` とテストの合成データは容量試算・判定検証であり、HorizonDB の実測結果ではありません。ローカル PITR の結果も別の証跡です。月次 99.95% の可用性は運用 SLI とエラーバジェットで別途審査します。
+
+CI は `scripts/run-quality-gates.sh --pr` / `--nightly` でコマンド・結果・ログハッシュを記録します。マニフェストの `invariants_verified` はクリーンなコミットで必要ゲートがすべて通過した項目だけを列挙し、リリース可否や Azure 実測を示しません。旧マニフェストは比較用に `quality/evidence/legacy-manifest.json` に保持しています。
 
 ---
 

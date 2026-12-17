@@ -7,18 +7,18 @@
 
 本リポジトリは、**Azure HorizonDB（PostgreSQL 17 互換マネージド DB）** をトランザクション正本（System of Record）として、高信頼・閉域・マルチテナント対応の EDI（電子データ交換）システムを構築・運用するための公式リファレンスフレームワーク（v1.0.0）です。
 
-> **フレームワーク実装の完了状況について**  
-> 基本設計 v0.4 およびデプロイメント計画で定義された **P0〜P6 の全フェーズ（コア台帳・テナント分離・IaC・形式検証・閉域ネットワーク・監査 WORM・証明書ローテーション・ゾーン HA・同一リージョン PITR 4 系統復旧・AS2 / UN/EDIFACT / ANSI X12 プロトコル・マルチセル移行・Supply Chain Graph / AI ガバナンス境界・段階カナリアリリース統制）** のフレームワーク実装およびローカル／Azure 実機検証はすべて完了しています。  
-> システム管理者は、本フレームワークをベースとして、自組織の取引先接続先・本番 ACR/GitHub OIDC・実当番通知チャネルを設定することで本番 EDI システムを構築できます。
+> **リファレンス実装の検証範囲（v1.0.0）**
+>
+> P0〜P6 の参照実装と検証手段を提供します。ローカル検証はマネージドサービスの容量や本番適格性を証明しません。HorizonDB の 60 分負荷試験は本リポジトリに実測結果がなく、本番 AS2 には別途 MIME/CMS 実装と取引先との相互運用試験が必要です。
 
 ---
 
 ## 主な特長（管理者向けハイライト）
 
 1. **厳格な EDI トランザクション不変条件（`INV-01`〜`INV-08`）の強制**
-   - **原本先行保存（Raw-before-ACK）**: 生バイト列を Azure Blob Storage と DB 受領台帳に永続化するまで受領 ACK（HTTPS `202` / AS2 MDN）を返しません。
+   - **原本先行保存（Raw-before-ACK）**: 設定済みの原本ストアへの保存と PostgreSQL の受領コミット後に、HTTPS `202` または AS2 の肯定受領情報を返します。AS2 の受領情報自体は署名付きワイヤー MDN ではありません。
    - **二重効果ゼロ・無断再送ゼロ**: 並行ワーカー、ブローカー再配信、プロセス強制終了（SIGKILL）時でも業務効果を 1 回に制限し、非冪等な外部送信先への結果不明（`UNKNOWN`）な自動再送を禁止します。
-   - **形式手法による裏付け**: Lean 4（`spec/lean/`）と TLA+/TLC（`spec/tla/`）による仕様記述と PostgreSQL 17 トレース照合をテストスイートに統合しています。
+   - **形式手法による裏付け**: Lean 4 のオラクルと PostgreSQL 17 トレースの照合、および TLA+/TLC による有界の安全性・進行性検査を実行します。
 2. **選択可能な 2 つのテナント分離モデル**
    - **`shared_rls`（既定）**: 共有 DB 上で PostgreSQL の `ENABLE` / `FORCE ROW LEVEL SECURITY` と非管理者ロールによりテナントを分離。
    - **`database_per_tenant`（Deployment Stamp）**: テナントごとに専用 DB・専用 Entra Managed Identity・専用 Blob コンテナを割り当てる高保証分離モデル（`deployments/database-per-tenant/`）。
@@ -28,7 +28,7 @@
 4. **実証済みの HA / 同一リージョン PITR 復旧プロトコル**
    - ゾーン冗長（Zone HA）Writer フェイルオーバー時の無重複自動再開に加え、時点復元（PITR）時に**独立 4 系統（SQL 台帳・Blob 原本・監査 WORM・取引先受領記録）**を照合・補修し、永続ルーティング Epoch の CAS 更新で安全に経路を切り替える復旧ランブックと検証器（`labs/p3/recovery/`）を提供します。
 5. **国際プロトコル（AS2 / UN/EDIFACT / ANSI X12）・Supply Chain Graph・AI 安全境界・段階リリース統制**
-   - AS2 1.1（SHA-256 MIC / 署名付き MDN）、欧州・APAC 標準の **UN/EDIFACT D.96A `ORDERS` / `CONTRL` / `ORDRSP`**、および北米標準の **ANSI ASC X12 `850` / `997` / `855`** の双方を同一 canonical ドメインモデル（`JPY`, `USD`, `EUR`, `GBP` 等）に正規化し、4 軸独立 ACK 状態機械とマルチセル移行フェンスを提供します（`src/p4_protocol.rs`）。
+   - AS2 の SHA-256 MIC を照合し、単一明細の **UN/EDIFACT D.96A `ORDERS`** と **ANSI ASC X12 `850`** を整数マイナー単位の同一 `Order` に正規化します。受領・機能・業務 ACK と配送状態を区別します（`src/p4_protocol.rs`）。
    - 台帳従属の Supply Chain Graph 投影（会社間グラント即時失効）と、基幹 EDI を一切阻害しない Fail-Open / 人間承認必須の AI・Copilot 境界（`src/p5_graph_ai.rs`）。
    - `R01`〜`R18` 受入条件ゲート（グローバル単一リージョン `SingleRegionPrimary` / `SingleRegionJapanEast` / 地域 DR 必須 `RegionalDrRequired` 対応）、事業・セキュリティ・SRE の 3 者承認検証、および 1 セル限定カナリアからの異常時自動ロールバック統制（`src/p6_readiness.rs`）。
 
@@ -71,7 +71,7 @@
 │   ├── broker.rs                      # Transactional Outbox / Service Bus 境界
 │   ├── tenancy.rs                     # テナント分離モード (shared_rls / database_per_tenant)
 │   ├── horizondb.rs                   # HorizonDB (PostgreSQL 17 / Entra TLS 1.3) アダプタ
-│   ├── p4_protocol.rs                 # AS2 1.1 / EDIFACT D.96A / ANSI X12 850, 4軸 ACK, マルチセル移行, 容量/SLO 評価
+│   ├── p4_protocol.rs                 # AS2 受領 / EDIFACT ORDERS / X12 850, 4軸 ACK, セル移行, 負荷判定
 │   ├── p5_graph_ai.rs                 # Supply Chain Graph 投影 (INV-06) & AI ガバナンス境界 (INV-07)
 │   ├── p6_readiness.rs                # R01-R18 受入ゲート, 3者承認, 段階カナリア自動切戻し
 │   └── bin/                           # ワーカー・監視バイナリ (broker, apply, dispatch, sql-observer)

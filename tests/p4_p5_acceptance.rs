@@ -1,12 +1,11 @@
 use edi_local::{
-    RawStore, Tenant,
+    Tenant,
     domain::Order,
     p4_protocol::{
         AckAxis, As2InboundRequest, BusinessAckState, CapacitySample, CellControlPlane,
-        DeliveryAxisState, FairTenantScheduler, FunctionalAckState, MdnDisposition,
-        MultiAxisDeliveryTracker, P4Error, PartnerAgreement, compute_mic_sha256,
-        evaluate_capacity_and_slo, format_edifact_orders, format_x12_850,
-        verify_as2_and_parse_edifact, verify_as2_and_parse_order,
+        DeliveryAxisState, FairTenantScheduler, FunctionalAckState, MultiAxisDeliveryTracker,
+        P4Error, PartnerAgreement, compute_mic_sha256, format_edifact_orders, format_x12_850,
+        summarize_capacity_samples, verify_as2_and_parse_edifact, verify_as2_and_parse_order,
     },
     p5_graph_ai::{
         AdvisoryEnrichmentOutcome, AiGovernanceBoundary, CandidateClaim, CopilotToolAction,
@@ -15,13 +14,10 @@ use edi_local::{
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
-use tempfile::tempdir;
 
 #[test]
 fn p4_and_p5_end_to_end_pipeline_verifies_invariants_inv01_through_inv07() {
-    let raw_dir = tempdir().expect("tempdir");
-
-    // 1. P4: Agreement-bound AS2 + EDIFACT verification over exact 20 KiB wire bytes & durable raw store receipt.
+    // 1. P4: Agreement and MIC checks on exact 20 KiB wire bytes before any receipt.
     let mut agreements = BTreeMap::new();
     let agreement = PartnerAgreement {
         agreement_id: "order-v1".into(),
@@ -63,16 +59,14 @@ fn p4_and_p5_end_to_end_pipeline_verifies_invariants_inv01_through_inv07() {
         unauthenticated_tenant_hint: Some("edi_tenant_b"),
         raw_wire_bytes: &wire_20kib,
     };
-    let (verified, mdn) =
+    let verified =
         verify_as2_and_parse_edifact(&agreements, &inbound).expect("AS2 + EDIFACT verified");
-    assert_eq!(verified.tenant, Tenant::A);
-    assert_eq!(verified.order, canonical_order);
-    assert_eq!(mdn.disposition, MdnDisposition::Processed);
-    assert!(mdn.durable_receipt_committed);
+    assert_eq!(verified.tenant(), Tenant::A);
+    assert_eq!(verified.order(), &canonical_order);
 
     // 1b. P4: ANSI ASC X12 850 (USD) auto-detected over AS2 + X12 997/855 acknowledgment axes.
     let x12_order = Order {
-        message_key: "msg-x12-850-us".into(),
+        message_key: "X1200850".into(),
         order_id: "ord-x12-850-us".into(),
         quantity: 10,
         unit_price_minor: 3_500,
@@ -92,25 +86,19 @@ fn p4_and_p5_end_to_end_pipeline_verifies_invariants_inv01_through_inv07() {
         agreement_id: "order-v1",
         as2_from: &agreement.as2_from,
         as2_to: &agreement.as2_to,
-        message_id: "<msg-x12-850-us@partner-a.example>",
+        message_id: "<X1200850@partner-a.example>",
         cert_sha256: &agreement.expected_cert_sha256,
         claimed_mic_sha256: &x12_mic,
         unauthenticated_tenant_hint: Some("edi_tenant_b"),
         raw_wire_bytes: &wire_x12,
     };
-    let (verified_x12, mdn_x12) =
+    let verified_x12 =
         verify_as2_and_parse_order(&agreements, &x12_inbound).expect("AS2 + X12 850 verified");
-    assert_eq!(verified_x12.tenant, Tenant::A);
-    assert_eq!(verified_x12.order, x12_order);
-    assert_eq!(mdn_x12.disposition, MdnDisposition::Processed);
+    assert_eq!(verified_x12.tenant(), Tenant::A);
+    assert_eq!(verified_x12.order(), &x12_order);
 
-    let mut x12_tracker = MultiAxisDeliveryTracker::new(
-        Tenant::A,
-        "order-v1",
-        "msg-x12-850-us",
-        "deliv-x12-1",
-        false,
-    );
+    let mut x12_tracker =
+        MultiAxisDeliveryTracker::new(Tenant::A, "order-v1", "X1200850", "deliv-x12-1", false);
     x12_tracker
         .record_ack(AckAxis::FunctionalX12_997, true)
         .unwrap();
@@ -120,26 +108,16 @@ fn p4_and_p5_end_to_end_pipeline_verifies_invariants_inv01_through_inv07() {
     assert_eq!(x12_tracker.functional_ack, FunctionalAckState::Accepted);
     assert_eq!(x12_tracker.business_ack, BusinessAckState::BusinessAccepted);
 
-    let canonical_bytes = serde_json::to_vec(&verified.order).expect("canonical order JSON");
-    let stored_digest = compute_mic_sha256(&canonical_bytes);
-    raw_dir
-        .path()
-        .store(verified.tenant, &stored_digest, &canonical_bytes)
-        .expect("store raw canonical payload");
-    let loaded = raw_dir
-        .path()
-        .load(verified.tenant, &stored_digest)
-        .expect("load raw canonical payload");
-    assert_eq!(loaded, canonical_bytes);
+    let ledger_digest = verified.wire_sha256();
 
     // 2. P4: Multi-cell control-plane routing, drain, dual source fences, delta verification, and epoch cutover.
     let mut cp = CellControlPlane::new(agreements);
     cp.register_tenant_cell(Tenant::A, "cell-01", 1).unwrap();
     cp.begin_migration(Tenant::A, "cell-02", 1).unwrap();
     assert_eq!(cp.drain_in_flight_to_unknown(Tenant::A).unwrap(), 1);
-    cp.confirm_source_fences(Tenant::A, true, true, &stored_digest)
+    cp.confirm_source_fences(Tenant::A, true, true, ledger_digest)
         .unwrap();
-    cp.verify_delta_copy(Tenant::A, &stored_digest).unwrap();
+    cp.verify_delta_copy(Tenant::A, ledger_digest).unwrap();
     let new_epoch = cp.cutover_epoch(Tenant::A).unwrap();
     assert_eq!(new_epoch, 2);
     assert_eq!(
@@ -158,7 +136,9 @@ fn p4_and_p5_end_to_end_pipeline_verifies_invariants_inv01_through_inv07() {
     );
     tracker.record_ack(AckAxis::FunctionalContrl, true).unwrap();
     tracker.record_ack(AckAxis::BusinessOrdrsp, true).unwrap();
-    tracker.record_ack(AckAxis::TransportMdn, true).unwrap();
+    tracker
+        .record_ack(AckAxis::TransportMdn(tracker.transport_attempt()), true)
+        .unwrap();
     assert_eq!(
         tracker.delivery_state,
         DeliveryAxisState::TransportConfirmed
@@ -177,9 +157,9 @@ fn p4_and_p5_end_to_end_pipeline_verifies_invariants_inv01_through_inv07() {
             processing_latency_ms: 400 + (i * 15),
         })
         .collect();
-    let report = evaluate_capacity_and_slo(2_000, 400, 60, &samples);
+    let report = summarize_capacity_samples(2_000, 400, 60, &samples);
     assert_eq!(report.required_cells, 9);
-    assert!(report.slo_passed);
+    assert!(report.sample_latency_passed);
 
     // 4. P5: Supply Chain Graph contiguous watermark, staging rebuild, and INV-06 cross-company grant revocation.
     let mut graph = SupplyChainGraphEngine::new();
@@ -188,7 +168,7 @@ fn p4_and_p5_end_to_end_pipeline_verifies_invariants_inv01_through_inv07() {
         partition_id: "p0".into(),
         sequence_no: 1,
         event_id: "ev-a-1".into(),
-        source_document_id: verified.order.message_key.clone(),
+        source_document_id: verified.order().message_key.clone(),
         canonical_vertex_id: "lot-e2e-1".into(),
         vertex_kind: VertexKind::Lot,
         entity_version: 1,
@@ -196,7 +176,7 @@ fn p4_and_p5_end_to_end_pipeline_verifies_invariants_inv01_through_inv07() {
         tombstone: false,
         edges: vec![GraphEdgeSpec {
             from_id: "lot-e2e-1".into(),
-            to_id: verified.order.order_id.clone(),
+            to_id: verified.order().order_id.clone(),
             kind: EdgeKind::Contains,
             valid_from_ms: 1_000,
             valid_to_ms: None,
@@ -207,14 +187,14 @@ fn p4_and_p5_end_to_end_pipeline_verifies_invariants_inv01_through_inv07() {
         partition_id: "p0".into(),
         sequence_no: 2,
         event_id: "ev-a-2".into(),
-        source_document_id: verified.order.message_key.clone(),
-        canonical_vertex_id: verified.order.order_id.clone(),
+        source_document_id: verified.order().message_key.clone(),
+        canonical_vertex_id: verified.order().order_id.clone(),
         vertex_kind: VertexKind::Order,
         entity_version: 1,
         committed_at_ms: 1_200,
         tombstone: false,
         edges: vec![GraphEdgeSpec {
-            from_id: verified.order.order_id.clone(),
+            from_id: verified.order().order_id.clone(),
             to_id: "ship-b-e2e-1".into(),
             kind: EdgeKind::Fulfills,
             valid_from_ms: 1_200,

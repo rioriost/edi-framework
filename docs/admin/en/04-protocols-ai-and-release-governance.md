@@ -8,23 +8,24 @@ This guide explains the management and operation of P4 (AS2 / UN/EDIFACT / ANSI 
 
 ## 4.1 International Protocols (AS2 / UN/EDIFACT / ANSI X12), 4-Axis ACKs & Multi-Cell Operations (P4: `src/p4_protocol.rs`)
 
-### 1. AS2 1.1, UN/EDIFACT D.96A `ORDERS` & ANSI ASC X12 `850` Adapters
+### 1. AS2 receipt boundary, UN/EDIFACT D.96A `ORDERS` & ANSI ASC X12 `850`
 - **Exact Wire-Bytes MIC Verification**:
-  - `verify_as2_and_parse_edifact`, `verify_as2_and_parse_x12_850`, and the auto-detecting `verify_as2_and_parse_order` compute the SHA-256 Message Integrity Check (MIC) over the **unmodified wire bytes** using constant-time comparison before parsing, emitting a signed AS2 MDN (`MdnDisposition::Processed` or negative disposition with `durable_receipt_committed = false`).
+  - `verify_as2_and_parse_*` compares authenticated adapter metadata against the `PartnerAgreement` and checks the SHA-256 MIC on the **unaltered payload bytes** in constant time. Success returns a verified envelope, not an MDN.
   - Unauthenticated tenant hints in HTTP/AS2 headers (`unauthenticated_tenant_hint`) are ignored; the tenant is resolved exclusively from the authenticated `PartnerAgreement`.
+  - `Session::receive_verified_as2` accepts the `order-v1` scope and returns an unsigned positive receipt descriptor only after durable raw storage and a PostgreSQL receipt commit. Exact duplicates can be acknowledged; a different payload with the same key is quarantined. MIME/CMS authentication and signed wire MDN generation must be supplied by an external adapter.
 - **Dual International EDI Standard Support (EDIFACT & ANSI X12)**:
   - **UN/EDIFACT D.96A `ORDERS`** (`parse_edifact_orders` / `format_edifact_orders`): Validates `UNB`, `UNH`, `BGM`, `CUX`, `QTY`, `PRI`, `UNT`, and `UNZ` segments and trailer counts.
-  - **ANSI ASC X12 `850` Purchase Order (004010/005010)** (`parse_x12_850` / `format_x12_850`): Validates `ISA`, `GS*PO`, `ST*850`, `BEG`, `CUR`, `PO1`, `CTT`, `SE`, `GE`, and `IEA` segments and control numbers.
-  - Both standards normalize into the identical canonical `domain::Order` structure using exact integer minor units across international currencies (`USD`, `EUR`, `GBP`, `JPY`, etc.).
+  - **ANSI ASC X12 `850` (004010/005010)**: A single-line, single-transaction profile. It checks a fixed 106-byte ISA, matching versions, and each envelope's matching trailer. `format_x12_850_with_envelope` keeps ISA interchange identifiers and controls separate from GS application identifiers and controls.
+  - Both profiles normalize to the canonical `domain::Order` in integer minor units. X12 PO1 prices are decimal major units; conversion rejects fractions that the currency cannot represent.
 
 ### 2. Orthogonal 4-Axis ACK State Machine (`MultiAxisDeliveryTracker`)
 To prevent conflating transport receipt (HTTP 202 / AS2 MDN) with syntax validation or ERP business acceptance, the framework tracks four independent state axes:
 1. **Delivery State** (`Queued`, `Sending`, `TransportConfirmed`, `Unknown`, `Retryable`, `DeadLetter`)
-2. **Transport Receipt ACK** (`AckAxis::TransportMdn`)
+2. **Transport Receipt ACK** (`AckAxis::TransportMdn(attempt)`)
 3. **Syntax / Functional ACK** (`AckAxis::FunctionalContrl` for EDIFACT `CONTRL`, or `AckAxis::FunctionalX12_997` for ANSI X12 `997`/`999`)
 4. **Business Application ACK** (`AckAxis::BusinessOrdrsp` for EDIFACT `ORDRSP`, or `AckAxis::BusinessX12_855` for ANSI X12 `855` Purchase Order Acknowledgment)
 
-- Out-of-order arrival (e.g., receiving a `CONTRL` or `997` before the AS2 MDN) automatically confirms transport delivery, while negative functional/business ACKs never trigger transport re-transmission (`UnsafeAutoResend`).
+- A requeue retains the prior attempt until `start_retry()`. Late MDNs from an older attempt cannot change the new attempt. A positive MDN or downstream ACK arriving before the retry starts prevents the resend.
 
 ### 3. Multi-Cell Migration Dual Fence (`CellControlPlane`) & Fair Tenant Scheduling
 Live tenant migration between cells follows a strict state machine in `CellControlPlane`:
@@ -33,10 +34,21 @@ Live tenant migration between cells follows a strict state machine in `CellContr
 3. `SourceFenced` (`confirm_source_fences`: requires *both* source database write fence and source outbound egress fence before delta verification)
 4. `DeltaVerified` → `Cutover` (`verify_delta_copy` & `cutover_epoch`: verifies SHA-256 ledger digest parity and increments the routing epoch, rejecting any stale-epoch worker operations via `StaleRoutingEpoch`).
 
-Within each cell, `FairTenantScheduler` enforces per-window tenant rate quotas and 20 KiB AS2/EDI envelope bounds to prevent noisy-neighbor starvation.
+`FairTenantScheduler` is an admission limiter with per-tenant window quotas and a 20 KiB envelope limit. It makes no scheduling or p99 latency guarantee.
 
-### 4. Capacity & Latency SLO Evaluator (`evaluate_capacity_and_slo`)
-- Evaluates cell sizing (`effective_cell_capacity = floor(validated_cell_capacity_mps * headroom_pct / 100)`), inter-cell skew (`max_cell_share_bps`), and p99 latency gates (`ingress p99 <= 500 ms` for 20 KiB envelopes, `internal processing p99 <= 5,000 ms`).
+### 4. R12 load-run evidence
+`cargo run --locked --bin edi-check-capacity < observation.json` calls `evaluate_capacity_benchmark` and returns a nonzero exit status for incomplete or failing observations. All fields describe the same cohort of unique messages.
+
+| Key | Measurement |
+| --- | --- |
+| `offered_per_second` | Counts for consecutive seconds, including zero for any idle second. At least 3,600 seconds, each with at least 2,000 offers. Do not count retries as new offers. |
+| `payload_bytes` | Raw payload size in bytes → message count. Every message must be 20,480 bytes. |
+| `ingress_ms` / `processing_ms` | Millisecond duration → message count. Measure from gateway acceptance (excluding the partner network) to durable receipt, then from durable receipt to internal commit. The p99 limits are 500 ms and 5,000 ms, respectively. |
+| `completed_by_cell` | Cell name → number of internal completions. Include provisioned idle cells. At least two cells with each cell's deviation within 15% of the mean. |
+
+Each histogram and the sum of cell completions must match total offers. Retain the measurement environment, UTC window, raw aggregation logs and commit SHA alongside the JSON. The evaluator checks consistency, not whether the input was measured. `summarize_capacity_samples`, synthetic tests, and local PostgreSQL PITR do not establish HorizonDB capacity. The monthly 99.95% availability SLO needs a separate review of production SLIs and error budgets.
+
+`scripts/run-quality-gates.sh --pr` / `--nightly` records commands, results, and log hashes. `invariants_verified` lists only checks backed by all required gates on a clean commit; it is neither release approval nor Azure benchmark evidence. The old report is retained at `quality/evidence/legacy-manifest.json` for comparison.
 
 ---
 

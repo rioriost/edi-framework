@@ -2,17 +2,15 @@
   "schema_version": "1.0.0",
   "repository": "rioriost/edi-framework",
   "recorded_at_utc": "2026-12-12T00:00:00Z",
-  "baseline_metrics": {
-    "rust_files": 41,
-    "python_files": 313,
-    "python_non_test_files": 182,
-    "python_total_lines": 69200,
-    "exact_ast_function_clone_clusters": 45,
-    "shared_function_name_clusters_ge_3": 186,
+  "measurement": {
+    "tool": "jscpd 4.0.8",
+    "configuration": ".jscpd.json",
+    "report": "jscpd/jscpd-report.json in the quality evidence artifact",
     "new_code_duplication_ceiling_pct": 3.0
   },
   "independence_policy": {
     "rule": "Independent verifiers and formal oracles (independent_verifier) MUST NOT import or execute product runtime modules (product) to compute expected digests, ledger transitions, or audit verdicts.",
+    "automated_scope": "The static check validates paths, review dates and direct Python imports in classified independent verifiers. Build dependencies, subprocess execution and existing evidence mutations require separate review.",
     "forbid_product_to_lab_dependency": true,
     "forbid_verifier_to_product_dependency": true,
     "forbid_fixed_evidence_mutation": true
@@ -44,11 +42,6 @@
       "description": "Repository quality gate verifier, non-oracle shared helpers, clone disposition registry, and invariant traceability manifest."
     },
     {
-      "path": "labs/p2-intake",
-      "role": "independent_verifier",
-      "description": "Isolated P2 raw-blob intake durability and crash-window harness."
-    },
-    {
       "path": "labs/p2-messaging",
       "role": "independent_verifier",
       "description": "Isolated P2 Service Bus AMQP link recovery and duplicate delivery probe."
@@ -71,7 +64,7 @@
     {
       "path": "labs/p3/audit",
       "role": "independent_verifier",
-      "description": "Independent P3 WORM audit hash-chain verifier, reconciliation notice pipeline, and SQL watchdog verifier (INV-05)."
+      "description": "Independent P3 WORM audit hash-chain verifier, reconciliation notice pipeline, and SQL watchdog verifier."
     },
     {
       "path": "labs/p3/audit-worm",
@@ -116,7 +109,7 @@
     {
       "path": "labs/p3/recovery",
       "role": "independent_verifier",
-      "description": "Independent 4-system (Raw Blob, DB PITR, WORM Audit, Partner ACK) reconciliation oracle (INV-08)."
+      "description": "Independent 4-system (Raw Blob, DB PITR, WORM Audit, Partner ACK) reconciliation oracle."
     },
     {
       "path": "labs/p3/release",
@@ -147,16 +140,6 @@
       "path": "labs/p3/audit/fixtures",
       "role": "fixed_evidence",
       "description": "Immutable signed audit manifest and evidence fixtures for regression verification."
-    },
-    {
-      "path": "labs/p3/recovery/fixtures",
-      "role": "fixed_evidence",
-      "description": "Immutable 4-system PITR recovery rehearsal fixtures."
-    },
-    {
-      "path": "labs/p3/release/fixtures",
-      "role": "fixed_evidence",
-      "description": "Immutable release gate evidence bundles."
     }
   ],
   "clone_dispositions": [
@@ -172,7 +155,7 @@
         "labs/p3/release/verify_release.py"
       ],
       "disposition": "intentional_independent",
-      "rationale": "Each independent verifier (`verify_audit.py`, `verify_release.py`, `native_runtime.py` vs `sdk_runtime.py`) must compute canonical JSON and SHA-256 independently so a serialization bug in a shared module cannot mask hash-chain or SDK-vs-native discrepancies. Non-oracle helpers are consolidated in `quality/shared_helpers.py`.",
+      "rationale": "Each independent verifier must compute canonical JSON and SHA-256 independently so a serialization bug in a shared module cannot mask hash-chain or SDK-vs-native discrepancies. The quality runner has its own non-oracle helper.",
       "review_by": "2027-06-30"
     },
     {
@@ -186,7 +169,7 @@
         "quality/shared_helpers.py"
       ],
       "disposition": "intentional_independent",
-      "rationale": "VM guest scripts (`guest.py`) are embedded into cloud-init / diagnostic VM payloads as single self-contained files with zero local package imports. Host-side tooling uses `quality/shared_helpers.py:loads_strict_json`.",
+      "rationale": "VM guest scripts are embedded as single self-contained files with no local imports. The standalone bridge also retains its own loader; the quality runner's loader is not wired into these processes.",
       "review_by": "2027-06-30"
     },
     {
@@ -199,8 +182,8 @@
         "labs/p2-public-control/scripts/gate.py",
         "quality/shared_helpers.py"
       ],
-      "disposition": "consolidated",
-      "rationale": "Consolidated canonical implementation in `quality/shared_helpers.py` (`same_arm_id`, `require_non_empty_str`, `utc_now`, `atomic_write_json`) for host-side scripts while preserving standalone execution of existing CI entrypoints.",
+      "disposition": "deferred",
+      "rationale": "The listed ARM consumers still use their own utilities. Consolidation requires a packaging and entrypoint compatibility check; the quality runner's helper does not constitute consolidation.",
       "review_by": "2027-06-30"
     },
     {
@@ -235,13 +218,13 @@
       "pattern": "Lean 4 / Rust / PostgreSQL order and ledger transition models",
       "locations": [
         "src/domain.rs",
-        "src/ledger.rs",
+        "src/pipeline.rs",
         "spec/lean/LocalOrder.lean",
         "spec/lean/LocalLedger.lean",
         "spec/tla/LocalEdi.tla"
       ],
       "disposition": "intentional_independent",
-      "rationale": "Formal specifications in Lean 4 and TLA+ serve as independent mathematical oracles cross-checked against Rust and PostgreSQL 17 traces (`lean_oracle_matches_rust_and_postgres`).",
+      "rationale": "Lean 4 is cross-checked against Rust and PostgreSQL 17 traces; TLA+ is independently model checked with its own bounded scenarios.",
       "review_by": "2027-12-31"
     }
   ]

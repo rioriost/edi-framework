@@ -23,7 +23,7 @@ from typing import Any
 
 def utc_now() -> str:
     """Returns the current UTC timestamp in canonical ISO-8601 `YYYY-MM-DDTHH:MM:SSZ` format."""
-    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def same_arm_id(left: str, right: str) -> bool:

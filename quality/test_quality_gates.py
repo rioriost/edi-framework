@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import pathlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,6 +14,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from quality.check_quality_gates import (  # noqa: E402
+    GateResult,
     build_evidence_manifest,
     check_clone_disposition_and_independence,
     check_invariants_traceability,
@@ -26,7 +28,9 @@ from quality.check_quality_gates import (  # noqa: E402
     check_tautological_assertions_in_text,
     check_workflow_pinning_in_text,
     validate_evidence_manifest_dict,
+    verified_invariants,
 )
+from quality.run_quality_gates import duplication_report  # noqa: E402
 from quality.shared_helpers import (  # noqa: E402
     atomic_write_json,
     canonical_json_bytes,
@@ -184,14 +188,72 @@ jobs:
         self.assertEqual(check_clone_disposition_and_independence(REPO_ROOT), [])
         self.assertEqual(check_invariants_traceability(REPO_ROOT), [])
 
-        manifest = build_evidence_manifest(
-            REPO_ROOT,
-            mode="pr",
-            gate_results=[
-                {"gate_id": "unit_test", "status": "passed", "summary": "0 violations"}
-            ],
-        )
+        manifest = build_evidence_manifest(REPO_ROOT, mode="pr", gate_results=[])
+        self.assertEqual(manifest["invariants_verified"], [])
         self.assertEqual(validate_evidence_manifest_dict(manifest, REPO_ROOT), [])
+        manifest["invariants_verified"] = ["INV-08"]
+        self.assertTrue(validate_evidence_manifest_dict(manifest, REPO_ROOT))
+
+    def test_invariant_evidence_requires_every_check_and_clean_provenance(self) -> None:
+        results: list[GateResult] = [
+            {"gate_id": gate, "command": ["test"], "status": "passed", "summary": "exit 0", "log_sha256": "0" * 64}
+            for gate in ("postgres_trace", "tlc_liveness", "tlc_no_settlement")
+        ]
+        self.assertNotIn("INV-08", verified_invariants(REPO_ROOT, results[:-1], dirty=False))
+        self.assertIn("INV-08", verified_invariants(REPO_ROOT, results, dirty=False))
+        self.assertEqual(verified_invariants(REPO_ROOT, results, dirty=True), [])
+        results[-1]["status"] = "failed"
+        self.assertNotIn("INV-08", verified_invariants(REPO_ROOT, results, dirty=False))
+        results[-1]["status"] = "skipped"
+        self.assertNotIn("INV-08", verified_invariants(REPO_ROOT, results, dirty=False))
+
+    def test_clone_gate_rejects_missing_locations_and_expired_or_non_independent_verdicts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "labs").mkdir()
+            (root / "labs/oracle.py").write_text("from quality import shared_helpers\n")
+            atomic_write_json(root / "quality/clone-disposition.json", {
+                "repository": "rioriost/edi-framework",
+                "component_classifications": [{"path": "labs", "role": "independent_verifier"}],
+                "clone_dispositions": [{
+                    "cluster_id": "CLONE-TEST",
+                    "disposition": "deferred",
+                    "rationale": "Test non-existent product location and independence.",
+                    "review_by": "2000-01-01",
+                    "locations": ["labs/oracle.py", "src/missing.rs"],
+                }],
+            })
+            errors = check_clone_disposition_and_independence(root)
+            self.assertEqual(len(errors), 3)
+            self.assertTrue(any("missing or invalid location src/missing.rs" in error for error in errors))
+            self.assertTrue(any("is expired" in error for error in errors))
+            self.assertTrue(any("independent verifier must not import `quality.shared_helpers`" in error for error in errors))
+
+    def test_duplication_counts_unique_added_lines_at_the_exact_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp).resolve()
+            atomic_write_json(root / ".jscpd.json", {"path": ["src"], "ignore": []})
+            source = root / "src/order.rs"
+            source.parent.mkdir()
+            source.write_text("existing\n" * 30)
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=root, check=True)
+            subprocess.run(["git", "add", "--", "src/order.rs"], cwd=root, check=True)
+            base = subprocess.check_output(["git", "write-tree"], cwd=root, text=True).strip()
+            source.write_text("existing\n" * 30 + "added\n" * 90)
+            (root / "src/untracked.rs").write_text("new\n" * 10)
+            report = root / "report.json"
+            first = {"name": "src/order.rs", "start": 20, "end": 33}
+            old = {"name": "src/order.rs", "start": 1, "end": 14}
+            clone = {"firstFile": first, "secondFile": old}
+            atomic_write_json(report, {"duplicates": [clone, clone]})
+            passed, summary = duplication_report(root, base, report)
+            self.assertTrue(passed, summary)
+            self.assertIn("3/100 lines", summary)
+            first["end"] = 34
+            atomic_write_json(report, {"duplicates": [clone]})
+            passed, summary = duplication_report(root, base, report)
+            self.assertFalse(passed, summary)
+            self.assertIn("4/100 lines", summary)
 
 
 if __name__ == "__main__":

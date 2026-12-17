@@ -73,10 +73,10 @@
 基本設計 v0.4（§4.2–4.3、§6、§7、§8、§9.4–9.6、§10）および配備計画 §2 の P4・P5・P6 要件に対応する Rust コア実装とエンドツーエンド受入試験を追加・検証した。
 
 - **P4 プロトコル・マルチセル・容量評価モジュール（[`src/p4_protocol.rs`](src/p4_protocol.rs)）**:
-  - **AS2 1.1 / UN/EDIFACT D.96A `ORDERS` アダプタ**: 20 KiB ペイロード生成、SHA-256 MIC（Message Integrity Check）の定数時間照合、署名付き MDN 生成、および canonical `OrderDocument` への正規化変換（文字セット・必須セグメント `UNB`/`UNH`/`BGM`/`DTM`/`NAD`/`LIN`/`UNT`/`UNZ`・件数整合の検証）。
-  - **4 軸分離 ACK 状態機械（`MultiAxisAckTracker`）**: ① トランスポート受領（HTTPS `202` / AS2 MDN）、② 構文 ACK（CONTRL / X12 997）、③ 業務 ACK（ORDRSP / X12 855）、④ 配送確認を独立軸として追跡し、軸の混同や「トランスポート ACK のみでの業務確定」「負の構文 ACK 後の業務 ACK 受理」を状態遷移違反として拒否。
-  - **マルチセル経路制御・セル間移行フェンス（`CellRouter`, `MigrationState`）**: `Active` → `Draining` → `Fenced` → `Switched` の 4 段階状態機械と CAS epoch により、`Draining`/`Fenced` 中の無断書込や未フェンス状態での切替を拒否（`INV-01`〜`INV-04` 維持）。また優先度・テナント別クォータ付きの Weighted Round-Robin スケジューラ（`FairTenantScheduler`）で noisy neighbor を隔離。
-  - **容量・SLO 評価器（`evaluate_capacity_and_slo`）**: 20 KiB ペイロード、ピーク 2,000 msg/s、60 分持続、p99 受付 ≤ 500 ms・内部処理 ≤ 5,000 ms、セル間インバランス ≤ 15% を判定し、単一負荷試験の結果を 99.95% 月次可用性 SLO の証明として誤認させない `monthly_slo_requires_rolling_window_review: true` ガードを強制。
+  - **AS2 受領と EDI 正規化**: SHA-256 MIC 照合と単一明細の EDIFACT D.96A `ORDERS` / X12 `850` の正規化を行う。`receive_verified_as2` は原本と DB 受領の永続化後に未署名の肯定受領情報を返す。MIME/CMS と署名付き MDN は未実装。
+  - **4 軸分離 ACK（`MultiAxisDeliveryTracker`）**: 再送開始時に送信世代を進め、遅延した旧世代の MDN を新しい試行に適用しない。受領 ACK と機能・業務 ACK は区別する。
+  - **マルチセル移行（`CellControlPlane`）**: 送信元の DB 書込と外部送信の双方のフェンスおよび差分ダイジェストを確認してからルーティング世代を進める。`FairTenantScheduler` はテナント別時間窓クォータによる受付制御。
+  - **R12 負荷判定（`evaluate_capacity_benchmark`）**: 20 KiB・毎秒 2,000 件以上を 60 分連続、受付／処理 p99 ≤ 500／5,000 ms、複数セルの平均からの偏差 ≤ 15% を同一母集団の集計で判定する。9 セルは試算であり、合成データのテストは HorizonDB の実測でも月次 SLO の証明でもない。入力仕様は[管理者ガイド](docs/admin/04-protocols-ai-and-release-governance.md#4-r12-負荷試験と証跡)を参照。
 - **P5 Supply Chain Graph 投影・HorizonDB AI ガバナンス境界モジュール（[`src/p5_graph_ai.rs`](src/p5_graph_ai.rs)）**:
   - **Supply Chain Graph 投影（`SupplyChainGraphProjection`, `INV-06`）**: 確定済み台帳イベント（`LedgerGraphEvent`）からのみテナント別・順序保証付き（`contiguous_watermark` + `gap_buffer`）でグラフを投影し、欠番がある間は watermark を進めず、staging 再構築＋原子切替（`rebuild_tenant_from_ledger_and_switch`）でいつでも台帳から再構築可能。
   - **会社間グラントと即時失効（`CrossCompanyGrant`, `traverse_shared_orders`, `INV-06`）**: 明示的な `CrossCompanyGrant`（有効期限・失効状態・許可 order ID スコープ）がある場合のみ会社間参照を許可し、`revoke_grant` 後は即座に `GrantRevoked` で遮断。投影ラグ p99 ≤ 60 秒（`60,000 ms`）の鮮度判定を実装。
@@ -87,7 +87,7 @@
   - **段階リリースと自動停止・切戻し（`StagedRolloutController`）**: 1 セル限定カナリア（`CanarySingleCell`）の観測時間通過後にのみ複数セル展開（`ExpandedMultiCell` / `FullProduction`）を許可し、p99 レイテンシ・エラーバジェット burn rate・二重効果・`UNKNOWN` 自動再送・監査欠落・フェンス違反のいずれかが閾値を逸脱した時点で即座に `HaltedAndRolledBack` へ遷移し、対象セルの送信遮断と既知の署名済み digest への切戻しを実行。
 - **検証結果**:
   - `cargo test --locked --all-targets --no-run` で全 6 ターゲットが警告 0・エラー 0 でビルド通過。
-  - `cargo test --locked --lib --test p3_audit_capture --test p3_release_compat --test p4_p5_acceptance` で単体試験 17 件（既存 8 件＋P4 4 件＋P5 3 件＋P6 2 件）、P3 試験 2 件、および `RawStore` 原本保管・AS2/EDIFACT 20 KiB・セル移行フェンス・4 軸 ACK・9 セル容量評価・Graph 投影／グラント失効（`INV-06`）・AI 統制／Fail-Open（`INV-07`）・P6 R01–R18 ゲート／段階カナリア切戻しを一気通貫で検証する E2E 受入試験 [`tests/p4_p5_acceptance.rs`](tests/p4_p5_acceptance.rs) がすべて合格。使い捨て PostgreSQL 17 結合試験 [`tests/local_edi.rs`](tests/local_edi.rs) にも `p4_as2_edifact_and_p5_graph_ai_pipeline_integrates_with_postgres_ledger` を追加済み。
+  - [`tests/p4_p5_acceptance.rs`](tests/p4_p5_acceptance.rs) は合成データによる参照実装の受入試験。現行の AS2 原本保存と受領コミットは使い捨て PostgreSQL 17 の [`tests/local_edi.rs`](tests/local_edi.rs) で別途検証する。コマンドと実行結果は品質ワークフローの成果物を参照。
 
 
 ## 再開順

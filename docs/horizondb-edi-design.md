@@ -316,6 +316,8 @@ The bounded `LocalEdiProgress.tla` model checks INV-08 separately from safety. O
 
 Do not equate message count with transactions; benchmark actual batch, line count, index/WAL amplification, retention, checkpoint and query distribution. Example sizing: if validated capacity of a cell is 400 msg/s at target p99 and headroom policy uses 60%, effective 240/s; ceil(2000/240)=9 cells before skew/HA. This is an arithmetic scenario, not measured HorizonDB throughput. Scale by queue age, writer CPU/WAL, lock wait, tenant skew; reserve quotas, per-tenant fair scheduling and rate limits. Partition audit/history by time; dedup ledger independent. Short tx, COPY/batch when useful, partial indexes on queue states, autovacuum tuned; archive cold data; use connection pool and bounded concurrency.
 
+The [R12 observation format and evaluator](admin/en/04-protocols-ai-and-release-governance.md#4-r12-load-run-evidence) cover the 60-minute load target and cell balance. Retain HorizonDB, WAL, queue age and cost observations separately; a passing evaluator result is not a complete R12 or monthly availability sign-off.
+
 | SLO candidate | Definition / target |
 |---|---|
 | ingress | p99 <=500 ms for 20 KiB from gateway acceptance to durable receipt under load; exclude partner network, include Blob + DB |

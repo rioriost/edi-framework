@@ -2,101 +2,105 @@ name: quality-gates
 
 on:
   pull_request:
-    branches:
-      - main
+    branches: [main]
   push:
-    branches:
-      - main
+    branches: [main]
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
     inputs:
       mode:
-        description: "Quality gate mode (pr or nightly)"
-        required: false
-        default: "pr"
+        description: Quality gate mode
+        default: pr
         type: choice
-        options:
-          - pr
-          - nightly
+        options: [pr, nightly]
 
 permissions:
   contents: read
 
 concurrency:
-  group: quality-gates-${{ github.workflow }}-${{ github.ref }}
+  group: quality-gates-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
-  rust-static-and-property-gates:
-    name: Rust Static Analysis & Property Invariants
+  quality:
+    name: Verification with execution evidence
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 60
+    env:
+      QUALITY_MODE: ${{ (github.event_name == 'schedule' || inputs.mode == 'nightly') && 'nightly' || 'pr' }}
+      QUALITY_BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD^' }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
 
-      - name: Ensure rustfmt and clippy components
+      - name: Install required PR tools
+        shell: bash
         run: |
           set -euo pipefail
-          rustup component add rustfmt clippy
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
+          printf 'RUSTUP_TOOLCHAIN=1.100.1\n' >> "$GITHUB_ENV"
+          export RUSTUP_TOOLCHAIN=1.100.1
+          rustup toolchain install nightly-2026-05-01 --profile minimal --component rust-src
+          cargo install --locked --version 0.13.2 cargo-fuzz
+          python3 -m venv "$RUNNER_TEMP/quality-python"
+          "$RUNNER_TEMP/quality-python/bin/pip" install --disable-pip-version-check ruff==0.15.13
+          npm install --global --prefix "$RUNNER_TEMP/quality-node" jscpd@4.0.8
+          printf '%s\n' "$RUNNER_TEMP/quality-python/bin" "$RUNNER_TEMP/quality-node/bin" >> "$GITHUB_PATH"
 
-      - name: Check Rust formatting and strict Clippy lints
+          elan_dir="$RUNNER_TEMP/quality-elan"
+          mkdir "$elan_dir"
+          curl --fail --silent --show-error --location --retry 2 --max-time 120 \
+            --proto '=https' --proto-redir '=https' --output "$elan_dir/elan.tar.gz" \
+            https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz
+          printf '%s  %s\n' 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4 \
+            "$elan_dir/elan.tar.gz" | sha256sum -c -
+          tar -xzf "$elan_dir/elan.tar.gz" -C "$elan_dir"
+          "$elan_dir/elan-init" -y --no-modify-path --default-toolchain "$(tr -d '[:space:]' < spec/lean/lean-toolchain)"
+          printf '%s\n' "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Install required nightly tools and PostgreSQL fixture
+        if: env.QUALITY_MODE == 'nightly'
+        shell: bash
         run: |
           set -euo pipefail
-          cargo fmt --all -- --check
-          cargo clippy --locked --all-targets --all-features -- -D warnings
+          cargo install --locked --version 27.1.0 cargo-mutants
+          cargo install --locked --version 0.22.3 cargo-deny
+          npm install --global --prefix "$RUNNER_TEMP/quality-node" pyright@1.1.414
+          bash scripts/build-pg17-fixture.sh "$RUNNER_TEMP/p3-pg17"
+          printf 'PG_BIN=%s\n' "$RUNNER_TEMP/p3-pg17/bin" >> "$GITHUB_ENV"
+          printf '%s\n' "$RUNNER_TEMP/p3-pg17/bin" >> "$GITHUB_PATH"
 
-      - name: Run unit, acceptance, property, and mutation-guard tests
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          curl --fail --silent --show-error --location --retry 2 --max-time 120 \
+            --proto '=https' --proto-redir '=https' --output "$jar" \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          printf '%s  %s\n' b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7 \
+            "$jar" | sha256sum -c -
+          printf 'TLA2TOOLS_JAR=%s\n' "$jar" >> "$GITHUB_ENV"
+
+      - name: Run required checks
+        shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked --all-features
+          base="$QUALITY_BASE"
+          if [[ "$base" == 0000000000000000000000000000000000000000 ]]; then
+            base=HEAD^
+          fi
+          bash scripts/run-quality-gates.sh "--$QUALITY_MODE" --base "$base" \
+            --evidence-dir "$RUNNER_TEMP/quality-evidence"
 
-  python-and-anti-pattern-gates:
-    name: LLM Anti-Pattern, Clone Disposition & Traceability Gates
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - name: Run custom LLM anti-pattern and traceability gates
-        run: |
-          set -euo pipefail
-          python3 quality/check_quality_gates.py --mode pr --no-write-manifest
-          python3 -m unittest -v quality/test_quality_gates.py
-
-  formal-lean-spec-gate:
-    name: Lean 4 Formal Specification Gate
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - name: Install elan and verify Lean 4 specifications
-        run: |
-          set -euo pipefail
-          TOOLCHAIN="$(tr -d '[:space:]' < spec/lean/lean-toolchain)"
-          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain "$TOOLCHAIN"
-          export PATH="$HOME/.elan/bin:$PATH"
-          (
-            cd spec/lean
-            lean --version
-            lean LocalOrder.lean
-            lean LocalLedger.lean
-          )
-
-  nightly-deep-verification:
-    name: Nightly Deep Verification (Fuzz, Audit & Mutation)
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'nightly')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - name: Run full quality gate runner in nightly mode
-        run: |
-          set -euo pipefail
-          bash scripts/run-quality-gates.sh --nightly --no-write-manifest
+      - name: Upload execution logs and manifest
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: quality-${{ env.QUALITY_MODE }}-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/quality-evidence/manifest.json
+            ${{ runner.temp }}/quality-evidence/*.log
+            ${{ runner.temp }}/quality-evidence/jscpd/jscpd-report.json
+            ${{ runner.temp }}/quality-evidence/mutants.out/outcomes.json
+            ${{ runner.temp }}/quality-evidence/*-corpus/crash-*
+          if-no-files-found: error

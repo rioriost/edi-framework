@@ -27,6 +27,10 @@ pub enum P4Error {
     InvalidOrder(#[from] DomainError),
     #[error("acknowledgment conflicts with an existing recorded outcome on the same axis")]
     AckConflict,
+    #[error("transport acknowledgment does not match the current delivery attempt")]
+    StaleDeliveryAttempt,
+    #[error("invalid or insufficient capacity benchmark evidence: {0}")]
+    InvalidCapacityBenchmark(&'static str),
     #[error("cannot automatically resend an uncertain delivery to a non-idempotent partner")]
     UnsafeAutoResend,
     #[error("control plane unavailable and agreement is not present in verified cache")]
@@ -71,6 +75,7 @@ pub struct As2InboundRequest<'a> {
     pub as2_from: &'a str,
     pub as2_to: &'a str,
     pub message_id: &'a str,
+    /// Peer fingerprint from the authenticated transport or verified CMS signer, never a request header.
     pub cert_sha256: &'a str,
     pub claimed_mic_sha256: &'a str,
     /// Optional unauthenticated header/query hint; must be ignored in favor of agreement resolution.
@@ -86,6 +91,7 @@ pub enum MdnDisposition {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Unsigned disposition data. AS2 MIME/CMS handling belongs to the transport adapter.
 pub struct As2Mdn {
     pub as2_from: String,
     pub as2_to: String,
@@ -96,12 +102,48 @@ pub struct As2Mdn {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedAs2Envelope {
-    pub tenant: Tenant,
-    pub agreement_id: String,
-    pub message_id: String,
-    pub wire_sha256: String,
-    pub order: Order,
+pub struct VerifiedAs2Envelope<'a> {
+    tenant: Tenant,
+    agreement_id: String,
+    as2_from: String,
+    as2_to: String,
+    message_id: String,
+    wire_sha256: String,
+    order: Order,
+    raw_wire_bytes: &'a [u8],
+}
+
+impl<'a> VerifiedAs2Envelope<'a> {
+    pub fn tenant(&self) -> Tenant {
+        self.tenant
+    }
+
+    pub fn agreement_id(&self) -> &str {
+        &self.agreement_id
+    }
+
+    pub fn order(&self) -> &Order {
+        &self.order
+    }
+
+    pub fn wire_sha256(&self) -> &str {
+        &self.wire_sha256
+    }
+
+    pub(crate) fn raw_wire_bytes(&self) -> &'a [u8] {
+        self.raw_wire_bytes
+    }
+
+    pub(crate) fn committed_disposition(&self) -> As2Mdn {
+        As2Mdn {
+            as2_from: self.as2_to.clone(),
+            as2_to: self.as2_from.clone(),
+            original_message_id: self.message_id.clone(),
+            computed_mic_sha256: self.wire_sha256.clone(),
+            disposition: MdnDisposition::Processed,
+            durable_receipt_committed: true,
+        }
+    }
 }
 
 /// Computes the exact SHA-256 Message Integrity Check (MIC) over the unmodified wire bytes.
@@ -115,16 +157,16 @@ pub fn compute_mic_sha256(raw_wire_bytes: &[u8]) -> String {
     hex
 }
 
-/// Verifies the AS2 envelope against the partner agreement over exact wire bytes before parsing.
+/// Checks agreement and MIC over exact wire bytes before parsing. Does not issue a positive MDN.
 /// Never trusts `unauthenticated_tenant_hint`; resolves `Tenant` solely from the authenticated agreement.
 #[allow(
     clippy::result_large_err,
-    reason = "AS2 verification returns optional signed MDN disposition alongside P4Error"
+    reason = "AS2 verification returns an optional error disposition alongside P4Error"
 )]
-pub fn verify_as2_and_parse_edifact(
+pub fn verify_as2_and_parse_edifact<'a>(
     agreements: &BTreeMap<String, PartnerAgreement>,
-    req: &As2InboundRequest<'_>,
-) -> Result<(VerifiedAs2Envelope, As2Mdn), (P4Error, Option<As2Mdn>)> {
+    req: &As2InboundRequest<'a>,
+) -> Result<VerifiedAs2Envelope<'a>, (P4Error, Option<As2Mdn>)> {
     verify_as2_with_parser(agreements, req, parse_edifact_orders)
 }
 
@@ -132,12 +174,12 @@ pub fn verify_as2_and_parse_edifact(
 /// ANSI ASC X12 `850` Purchase Order interchange into a canonical `domain::Order`.
 #[allow(
     clippy::result_large_err,
-    reason = "AS2 verification returns optional signed MDN disposition alongside P4Error"
+    reason = "AS2 verification returns an optional error disposition alongside P4Error"
 )]
-pub fn verify_as2_and_parse_x12_850(
+pub fn verify_as2_and_parse_x12_850<'a>(
     agreements: &BTreeMap<String, PartnerAgreement>,
-    req: &As2InboundRequest<'_>,
-) -> Result<(VerifiedAs2Envelope, As2Mdn), (P4Error, Option<As2Mdn>)> {
+    req: &As2InboundRequest<'a>,
+) -> Result<VerifiedAs2Envelope<'a>, (P4Error, Option<As2Mdn>)> {
     verify_as2_with_parser(agreements, req, parse_x12_850)
 }
 
@@ -145,43 +187,52 @@ pub fn verify_as2_and_parse_x12_850(
 /// ANSI ASC X12 (`ISA*`) purchase order interchanges, normalizing either into `domain::Order`.
 #[allow(
     clippy::result_large_err,
-    reason = "AS2 verification returns optional signed MDN disposition alongside P4Error"
+    reason = "AS2 verification returns an optional error disposition alongside P4Error"
 )]
-pub fn verify_as2_and_parse_order(
+pub fn verify_as2_and_parse_order<'a>(
     agreements: &BTreeMap<String, PartnerAgreement>,
-    req: &As2InboundRequest<'_>,
-) -> Result<(VerifiedAs2Envelope, As2Mdn), (P4Error, Option<As2Mdn>)> {
+    req: &As2InboundRequest<'a>,
+) -> Result<VerifiedAs2Envelope<'a>, (P4Error, Option<As2Mdn>)> {
     verify_as2_with_parser(agreements, req, |raw_bytes| {
-        let trimmed = raw_bytes
-            .iter()
-            .copied()
-            .skip_while(|b| matches!(b, b' ' | b'\r' | b'\n' | b'\t'))
-            .take(4)
-            .collect::<Vec<u8>>();
-        if trimmed.starts_with(b"ISA*") {
-            parse_x12_850(raw_bytes)
-        } else {
-            parse_edifact_orders(raw_bytes)
+        match interchange_format(raw_bytes) {
+            Some(parse) => parse(raw_bytes),
+            None => Err(P4Error::InvalidEdifact("unknown interchange header")),
         }
     })
 }
 
+type InterchangeParser = fn(&[u8]) -> Result<Order, P4Error>;
+
+pub(crate) fn interchange_format(bytes: &[u8]) -> Option<InterchangeParser> {
+    let first = bytes.trim_ascii_start();
+    if first.starts_with(b"ISA*") {
+        Some(parse_x12_850)
+    } else if first.starts_with(b"UNB+") {
+        Some(parse_edifact_orders)
+    } else {
+        None
+    }
+}
+
 #[allow(
     clippy::result_large_err,
-    reason = "AS2 verification returns optional signed MDN disposition alongside P4Error"
+    reason = "AS2 verification returns an optional error disposition alongside P4Error"
 )]
-fn verify_as2_with_parser<F>(
+fn verify_as2_with_parser<'a, F>(
     agreements: &BTreeMap<String, PartnerAgreement>,
-    req: &As2InboundRequest<'_>,
+    req: &As2InboundRequest<'a>,
     parser: F,
-) -> Result<(VerifiedAs2Envelope, As2Mdn), (P4Error, Option<As2Mdn>)>
+) -> Result<VerifiedAs2Envelope<'a>, (P4Error, Option<As2Mdn>)>
 where
     F: FnOnce(&[u8]) -> Result<Order, P4Error>,
 {
     if req.raw_wire_bytes.len() > MAX_ENVELOPE_BYTES {
         return Err((P4Error::EnvelopeTooLarge, None));
     }
-    let Some(agreement) = agreements.get(req.agreement_id) else {
+    let Some(agreement) = agreements
+        .get(req.agreement_id)
+        .filter(|agreement| agreement.agreement_id == req.agreement_id)
+    else {
         return Err((P4Error::UnknownAgreement, None));
     };
     let tenant = agreement.resolved_tenant().map_err(|e| (e, None))?;
@@ -227,25 +278,16 @@ where
         ));
     }
 
-    let order = parser(req.raw_wire_bytes).map_err(|e| (e, None))?;
-    let mdn = As2Mdn {
-        as2_from: agreement.as2_to.clone(),
-        as2_to: agreement.as2_from.clone(),
-        original_message_id: req.message_id.to_owned(),
-        computed_mic_sha256: computed_mic.clone(),
-        disposition: MdnDisposition::Processed,
-        durable_receipt_committed: true,
-    };
-    Ok((
-        VerifiedAs2Envelope {
-            tenant,
-            agreement_id: agreement.agreement_id.clone(),
-            message_id: req.message_id.to_owned(),
-            wire_sha256: computed_mic,
-            order,
-        },
-        mdn,
-    ))
+    Ok(VerifiedAs2Envelope {
+        tenant,
+        agreement_id: agreement.agreement_id.clone(),
+        as2_from: agreement.as2_from.clone(),
+        as2_to: agreement.as2_to.clone(),
+        message_id: req.message_id.to_owned(),
+        wire_sha256: computed_mic,
+        order: parser(req.raw_wire_bytes).map_err(|e| (e, None))?,
+        raw_wire_bytes: req.raw_wire_bytes,
+    })
 }
 
 /// Parses a bounded synthetic EDIFACT ORDERS D.96A interchange into a canonical `domain::Order`.
@@ -442,20 +484,85 @@ pub fn format_edifact_orders(
     Ok(bytes)
 }
 
-/// Parses a bounded ANSI ASC X12 `850` (004010/005010) Purchase Order interchange into a
-/// canonical `domain::Order`.
-///
-/// Expected segments (separated by `~` with optional ASCII whitespace/newlines between segments):
-/// - `ISA*00*          *00*          *ZZ*<sender>*ZZ*<recipient>*<date>*<time>*U*00401*<control_number>*0*P*>~`
-/// - `GS*PO*<sender>*<recipient>*<date>*<time>*<control_number>*X*004010~`
-/// - `ST*850*<message_key>~`
-/// - `BEG*00*SA*<order_id>**<date>~`
-/// - `CUR*BY*<currency>~`
-/// - `PO1*1*<quantity>*EA*<unit_price_minor>~`
-/// - `CTT*1~`
-/// - `SE*6*<message_key>~`
-/// - `GE*1*<control_number>~`
-/// - `IEA*1*<control_number>~`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum X12Version {
+    V004010,
+    V005010,
+}
+
+impl X12Version {
+    fn codes(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::V004010 => ("00401", "004010", "U"),
+            Self::V005010 => ("00501", "005010", "^"),
+        }
+    }
+}
+
+pub struct X12Envelope<'a> {
+    pub version: X12Version,
+    pub interchange_sender: &'a str,
+    pub interchange_recipient: &'a str,
+    pub interchange_control: &'a str,
+    pub group_sender: &'a str,
+    pub group_recipient: &'a str,
+    pub group_control: &'a str,
+    pub date: &'a str,
+    pub time: &'a str,
+}
+
+fn x12_digits(value: &str, width: usize) -> bool {
+    value.len() == width && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn x12_key(value: &str, min: usize, max: usize) -> bool {
+    (min..=max).contains(&value.len()) && domain::valid_key(value)
+}
+
+fn x12_control(value: &str, min: usize, max: usize) -> bool {
+    (min..=max).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn x12_price_scale(currency: &str) -> Result<u32, P4Error> {
+    match currency {
+        "JPY" => Ok(0),
+        "USD" | "EUR" | "GBP" | "CHF" | "CAD" | "AUD" | "SGD" => Ok(2),
+        _ => Err(P4Error::InvalidX12(
+            "currency has no configured minor-unit scale",
+        )),
+    }
+}
+
+fn parse_x12_price(value: &str, currency: &str) -> Result<i64, P4Error> {
+    let scale = x12_price_scale(currency)?;
+    let invalid = P4Error::InvalidX12("invalid or inexact PO1 unit price");
+    let (units, fraction) = match value.split_once('.') {
+        Some((units, fraction)) if !fraction.is_empty() => (units, fraction),
+        Some(_) => return Err(invalid),
+        None => (value, ""),
+    };
+    if units.is_empty()
+        || !units.bytes().all(|byte| byte.is_ascii_digit())
+        || fraction.len() > scale as usize
+        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(invalid);
+    }
+    let units = units.parse::<i64>().map_err(|_| invalid.clone())?;
+    let decimals = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse::<i64>().map_err(|_| invalid.clone())?
+            * 10_i64.pow(scale - fraction.len() as u32)
+    };
+    units
+        .checked_mul(10_i64.pow(scale))
+        .and_then(|value| value.checked_add(decimals))
+        .ok_or(invalid)
+}
+
+/// Parses the single-order X12 850 profile: ASCII `*`/`~`, one interchange, group,
+/// transaction and EA line, with independent ISA/GS control numbers and decimal prices.
 pub fn parse_x12_850(raw_bytes: &[u8]) -> Result<Order, P4Error> {
     if raw_bytes.len() > MAX_ENVELOPE_BYTES {
         return Err(P4Error::EnvelopeTooLarge);
@@ -488,33 +595,68 @@ pub fn parse_x12_850(raw_bytes: &[u8]) -> Result<Order, P4Error> {
     }
 
     let isa: Vec<&str> = segments[0].split('*').collect();
-    if isa.len() != 17
+    if segments[0].len() != 105
+        || !segments[0].is_ascii()
+        || isa.len() != 17
         || isa[0] != "ISA"
-        || isa[5] != "ZZ"
-        || isa[7] != "ZZ"
-        || !domain::valid_key(isa[6].trim())
-        || !domain::valid_key(isa[8].trim())
-        || !domain::valid_key(isa[13])
+        || isa[1..5] != ["00", "          ", "00", "          "]
+        || ![isa[5], isa[7]]
+            .iter()
+            .all(|id| id.len() == 2 && id.bytes().all(|c| c.is_ascii_alphanumeric()))
+        || isa[6].len() != 15
+        || !x12_key(isa[6].trim_end_matches(' '), 1, 15)
+        || isa[8].len() != 15
+        || !x12_key(isa[8].trim_end_matches(' '), 1, 15)
+        || !x12_digits(isa[9], 6)
+        || !x12_digits(isa[10], 4)
+        || !x12_digits(isa[13], 9)
+        || !matches!(isa[14], "0" | "1")
+        || !matches!(isa[15], "P" | "T")
+        || isa[16].len() != 1
+        || !isa[16].as_bytes()[0].is_ascii_punctuation()
     {
         return Err(P4Error::InvalidX12("invalid ISA header"));
     }
-    let sender = isa[6].trim();
-    let recipient = isa[8].trim();
-    let control_number = isa[13];
+    let version = match (isa[12], isa[11]) {
+        ("00401", "U") => X12Version::V004010,
+        ("00501", separator)
+            if separator.len() == 1
+                && separator.as_bytes()[0].is_ascii_punctuation()
+                && separator != isa[16] =>
+        {
+            X12Version::V005010
+        }
+        _ => {
+            return Err(P4Error::InvalidX12(
+                "unsupported ISA version or repetition separator",
+            ));
+        }
+    };
+    let (_, group_version, _) = version.codes();
 
     let gs: Vec<&str> = segments[1].split('*').collect();
     if gs.len() != 9
         || gs[0] != "GS"
         || gs[1] != "PO"
-        || gs[2] != sender
-        || gs[3] != recipient
-        || gs[6] != control_number
+        || !x12_key(gs[2], 2, 15)
+        || !x12_key(gs[3], 2, 15)
+        || !x12_digits(gs[4], 8)
+        || ![4, 6, 7, 8].contains(&gs[5].len())
+        || !x12_digits(gs[5], gs[5].len())
+        || !x12_control(gs[6], 1, 9)
+        || gs[7] != "X"
+        || gs[8] != group_version
     {
         return Err(P4Error::InvalidX12("invalid GS functional group header"));
     }
 
     let st: Vec<&str> = segments[2].split('*').collect();
-    if st.len() != 3 || st[0] != "ST" || st[1] != "850" {
+    if !(st.len() == 3
+        || (st.len() == 4 && version == X12Version::V005010 && st[3] == group_version))
+        || st[0] != "ST"
+        || st[1] != "850"
+        || !x12_key(st[2], 4, 9)
+    {
         return Err(P4Error::InvalidX12("invalid ST*850 transaction set header"));
     }
     let message_key = st[2];
@@ -525,8 +667,7 @@ pub fn parse_x12_850(raw_bytes: &[u8]) -> Result<Order, P4Error> {
         || beg[1] != "00"
         || beg[2] != "SA"
         || !beg[4].is_empty()
-        || beg[5].is_empty()
-        || !beg[5].bytes().all(|b| b.is_ascii_digit())
+        || !x12_digits(beg[5], 8)
     {
         return Err(P4Error::InvalidX12("invalid BEG segment"));
     }
@@ -545,9 +686,7 @@ pub fn parse_x12_850(raw_bytes: &[u8]) -> Result<Order, P4Error> {
     let quantity: i32 = po1[2]
         .parse()
         .map_err(|_| P4Error::InvalidX12("invalid PO1 quantity integer"))?;
-    let unit_price_minor: i64 = po1[4]
-        .parse()
-        .map_err(|_| P4Error::InvalidX12("invalid PO1 unit price minor integer"))?;
+    let unit_price_minor = parse_x12_price(po1[4], currency)?;
 
     if segments[6] != "CTT*1" {
         return Err(P4Error::InvalidX12(
@@ -561,12 +700,12 @@ pub fn parse_x12_850(raw_bytes: &[u8]) -> Result<Order, P4Error> {
     }
 
     let ge: Vec<&str> = segments[8].split('*').collect();
-    if ge.len() != 3 || ge[0] != "GE" || ge[1] != "1" || ge[2] != control_number {
+    if ge.len() != 3 || ge[0] != "GE" || ge[1] != "1" || ge[2] != gs[6] {
         return Err(P4Error::InvalidX12("GE functional group trailer mismatch"));
     }
 
     let iea: Vec<&str> = segments[9].split('*').collect();
-    if iea.len() != 3 || iea[0] != "IEA" || iea[1] != "1" || iea[2] != control_number {
+    if iea.len() != 3 || iea[0] != "IEA" || iea[1] != "1" || iea[2] != isa[13] {
         return Err(P4Error::InvalidX12("IEA interchange trailer mismatch"));
     }
 
@@ -581,8 +720,7 @@ pub fn parse_x12_850(raw_bytes: &[u8]) -> Result<Order, P4Error> {
     Ok(domain::parse_order(&bytes)?)
 }
 
-/// Formats a canonical `domain::Order` as a deterministic ANSI ASC X12 `850` Purchase Order
-/// interchange, padded with trailing spaces after the final segment if requested.
+/// Formats a deterministic 004010 fixture using the same IDs on ISA and GS.
 pub fn format_x12_850(
     sender: &str,
     recipient: &str,
@@ -590,33 +728,79 @@ pub fn format_x12_850(
     order: &Order,
     pad_to_bytes: Option<usize>,
 ) -> Result<Vec<u8>, P4Error> {
-    if !domain::valid_key(sender)
-        || !domain::valid_key(recipient)
-        || !domain::valid_key(control_number)
+    format_x12_850_with_envelope(
+        &X12Envelope {
+            version: X12Version::V004010,
+            interchange_sender: sender,
+            interchange_recipient: recipient,
+            interchange_control: control_number,
+            group_sender: sender,
+            group_recipient: recipient,
+            group_control: control_number,
+            date: "20261206",
+            time: "1200",
+        },
+        order,
+        pad_to_bytes,
+    )
+}
+
+pub fn format_x12_850_with_envelope(
+    envelope: &X12Envelope<'_>,
+    order: &Order,
+    pad_to_bytes: Option<usize>,
+) -> Result<Vec<u8>, P4Error> {
+    if !x12_key(envelope.interchange_sender, 1, 15)
+        || !x12_key(envelope.interchange_recipient, 1, 15)
+        || !x12_digits(envelope.interchange_control, 9)
+        || !x12_key(envelope.group_sender, 2, 15)
+        || !x12_key(envelope.group_recipient, 2, 15)
+        || !x12_control(envelope.group_control, 1, 9)
+        || !x12_digits(envelope.date, 8)
+        || !x12_digits(envelope.time, 4)
+        || !x12_key(&order.message_key, 4, 9)
     {
         return Err(P4Error::InvalidX12(
-            "sender, recipient, and control_number must satisfy valid_key",
+            "invalid outbound X12 identifiers, controls, or timestamp",
         ));
     }
     validate_order_for_format(order, P4Error::InvalidX12)?;
-
+    let (version, group_version, repetition) = envelope.version.codes();
+    let scale = x12_price_scale(&order.currency)? as usize;
+    let price = if scale == 0 {
+        order.unit_price_minor.to_string()
+    } else {
+        let factor = 10_i64.pow(scale as u32);
+        format!(
+            "{}.{:0scale$}",
+            order.unit_price_minor / factor,
+            order.unit_price_minor % factor
+        )
+    };
+    let isa_date = &envelope.date[2..];
     let body = format!(
-        "ISA*00*          *00*          *ZZ*{sender}*ZZ*{recipient}*261206*1200*U*00401*{control_number}*0*P*>~\n\
-         GS*PO*{sender}*{recipient}*20261206*1200*{control_number}*X*004010~\n\
-         ST*850*{}~\n\
-         BEG*00*SA*{}**20261206~\n\
-         CUR*BY*{}~\n\
-         PO1*1*{}*EA*{}~\n\
+        "ISA*00*          *00*          *ZZ*{sender:<15}*ZZ*{recipient:<15}*{isa_date}*{time}*{repetition}*{version}*{ic}*0*P*>~\n\
+         GS*PO*{group_sender}*{group_recipient}*{date}*{time}*{gc}*X*{group_version}~\n\
+         ST*850*{message_key}~\n\
+         BEG*00*SA*{order_id}**{date}~\n\
+         CUR*BY*{currency}~\n\
+         PO1*1*{quantity}*EA*{price}~\n\
          CTT*1~\n\
-         SE*6*{}~\n\
-         GE*1*{control_number}~\n\
-         IEA*1*{control_number}~",
-        order.message_key,
-        order.order_id,
-        order.currency,
-        order.quantity,
-        order.unit_price_minor,
-        order.message_key
+         SE*6*{message_key}~\n\
+         GE*1*{gc}~\n\
+         IEA*1*{ic}~",
+        sender = envelope.interchange_sender,
+        recipient = envelope.interchange_recipient,
+        date = envelope.date,
+        time = envelope.time,
+        ic = envelope.interchange_control,
+        gc = envelope.group_control,
+        group_sender = envelope.group_sender,
+        group_recipient = envelope.group_recipient,
+        message_key = order.message_key,
+        order_id = order.order_id,
+        currency = order.currency,
+        quantity = order.quantity,
     );
     let mut bytes = body.into_bytes();
     if let Some(target_len) = pad_to_bytes {
@@ -662,7 +846,7 @@ pub enum BusinessAckState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AckAxis {
-    TransportMdn,
+    TransportMdn(u64),
     /// UN/EDIFACT `CONTRL` syntax/functional acknowledgment.
     FunctionalContrl,
     /// ANSI ASC X12 `997` (or `999`) functional acknowledgment.
@@ -685,8 +869,14 @@ pub struct MultiAxisDeliveryTracker {
     pub partner_supports_idempotent_retry: bool,
     pub delivery_state: DeliveryAxisState,
     pub transport_mdn_accepted: Option<bool>,
+    #[serde(default = "first_transport_attempt")]
+    transport_attempt: u64,
     pub functional_ack: FunctionalAckState,
     pub business_ack: BusinessAckState,
+}
+
+fn first_transport_attempt() -> u64 {
+    1
 }
 
 impl MultiAxisDeliveryTracker {
@@ -705,6 +895,7 @@ impl MultiAxisDeliveryTracker {
             partner_supports_idempotent_retry,
             delivery_state: DeliveryAxisState::Sending,
             transport_mdn_accepted: None,
+            transport_attempt: first_transport_attempt(),
             functional_ack: FunctionalAckState::Awaiting,
             business_ack: BusinessAckState::BusinessPending,
         }
@@ -719,9 +910,16 @@ impl MultiAxisDeliveryTracker {
         }
     }
 
+    pub fn transport_attempt(&self) -> u64 {
+        self.transport_attempt
+    }
+
     pub fn record_ack(&mut self, axis: AckAxis, accepted: bool) -> Result<(), P4Error> {
         match axis {
-            AckAxis::TransportMdn => {
+            AckAxis::TransportMdn(attempt) => {
+                if attempt != self.transport_attempt {
+                    return Err(P4Error::StaleDeliveryAttempt);
+                }
                 if let Some(existing) = self.transport_mdn_accepted {
                     if existing != accepted {
                         return Err(P4Error::AckConflict);
@@ -735,11 +933,11 @@ impl MultiAxisDeliveryTracker {
                     return Err(P4Error::AckConflict);
                 }
                 self.transport_mdn_accepted = Some(accepted);
-                self.delivery_state = if accepted {
-                    DeliveryAxisState::TransportConfirmed
-                } else {
-                    DeliveryAxisState::Retryable
-                };
+                if accepted {
+                    self.delivery_state = DeliveryAxisState::TransportConfirmed;
+                } else if self.delivery_state != DeliveryAxisState::Queued {
+                    self.delivery_state = DeliveryAxisState::Retryable;
+                }
                 Ok(())
             }
             AckAxis::FunctionalContrl | AckAxis::FunctionalX12_997 => {
@@ -755,11 +953,7 @@ impl MultiAxisDeliveryTracker {
                 }
                 self.functional_ack = target;
                 // Observing a functional CONTRL or X12 997 proves transport reached the partner even if MDN arrived late.
-                if self.delivery_state == DeliveryAxisState::Unknown
-                    || self.delivery_state == DeliveryAxisState::Sending
-                {
-                    self.delivery_state = DeliveryAxisState::TransportConfirmed;
-                }
+                self.confirm_transport_from_downstream_ack();
                 Ok(())
             }
             AckAxis::BusinessOrdrsp | AckAxis::BusinessX12_855 => {
@@ -774,13 +968,21 @@ impl MultiAxisDeliveryTracker {
                     return Err(P4Error::AckConflict);
                 }
                 self.business_ack = target;
-                if self.delivery_state == DeliveryAxisState::Unknown
-                    || self.delivery_state == DeliveryAxisState::Sending
-                {
-                    self.delivery_state = DeliveryAxisState::TransportConfirmed;
-                }
+                self.confirm_transport_from_downstream_ack();
                 Ok(())
             }
+        }
+    }
+
+    fn confirm_transport_from_downstream_ack(&mut self) {
+        if matches!(
+            self.delivery_state,
+            DeliveryAxisState::Unknown
+                | DeliveryAxisState::Sending
+                | DeliveryAxisState::Queued
+                | DeliveryAxisState::Retryable
+        ) {
+            self.delivery_state = DeliveryAxisState::TransportConfirmed;
         }
     }
 
@@ -795,13 +997,11 @@ impl MultiAxisDeliveryTracker {
         }
         match self.delivery_state {
             DeliveryAxisState::Retryable => {
-                self.transport_mdn_accepted = None;
                 self.delivery_state = DeliveryAxisState::Queued;
                 Ok(())
             }
             DeliveryAxisState::Unknown => {
                 if self.partner_supports_idempotent_retry || operator_authorized {
-                    self.transport_mdn_accepted = None;
                     self.delivery_state = DeliveryAxisState::Queued;
                     Ok(())
                 } else {
@@ -810,6 +1010,24 @@ impl MultiAxisDeliveryTracker {
             }
             _ => Err(P4Error::UnsafeAutoResend),
         }
+    }
+
+    /// Starts the queued retry and returns the attempt to bind to its outbound message ID.
+    /// An ACK received before this transition still belongs to the previous attempt.
+    pub fn start_retry(&mut self) -> Result<u64, P4Error> {
+        if self.delivery_state != DeliveryAxisState::Queued
+            || self.functional_ack != FunctionalAckState::Awaiting
+            || self.business_ack != BusinessAckState::BusinessPending
+        {
+            return Err(P4Error::UnsafeAutoResend);
+        }
+        self.transport_attempt = self
+            .transport_attempt
+            .checked_add(1)
+            .ok_or(P4Error::UnsafeAutoResend)?;
+        self.transport_mdn_accepted = None;
+        self.delivery_state = DeliveryAxisState::Sending;
+        Ok(self.transport_attempt)
     }
 }
 
@@ -1074,7 +1292,7 @@ pub struct CapacityEvaluation {
     pub processing_p95_ms: u64,
     pub processing_p99_ms: u64,
     pub max_cell_share_bps: u64,
-    pub slo_passed: bool,
+    pub sample_latency_passed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1086,11 +1304,8 @@ pub struct CapacitySample {
     pub processing_latency_ms: u64,
 }
 
-/// Evaluates P4 cell sizing, tenant/cell skew, and p99 latency SLO gates (§8, `R12`):
-/// - `ingress p99 <= 500 ms` for 20 KiB envelopes
-/// - `internal processing p99 <= 5,000 ms`
-/// - `effective_cell_capacity = floor(validated_cell_capacity_mps * headroom_pct / 100)`
-pub fn evaluate_capacity_and_slo(
+/// Calculates sizing and latency statistics from samples. This does not qualify a load run.
+pub fn summarize_capacity_samples(
     peak_rate_mps: usize,
     validated_cell_capacity_mps: usize,
     headroom_pct: usize,
@@ -1131,10 +1346,8 @@ pub fn evaluate_capacity_and_slo(
     let processing_p95_ms = percentile(&proc_lat, 95);
     let processing_p99_ms = percentile(&proc_lat, 99);
 
-    let slo_passed = total_messages > 0
-        && required_cells > 0
-        && ingress_p99_ms <= 500
-        && processing_p99_ms <= 5_000;
+    let sample_latency_passed =
+        total_messages > 0 && ingress_p99_ms <= 500 && processing_p99_ms <= 5_000;
 
     CapacityEvaluation {
         required_cells,
@@ -1148,8 +1361,108 @@ pub fn evaluate_capacity_and_slo(
         processing_p95_ms,
         processing_p99_ms,
         max_cell_share_bps,
-        slo_passed,
+        sample_latency_passed,
     }
+}
+
+/// Counts must describe the same cohort of unique valid messages in a contiguous
+/// observation window. Include zeros for idle seconds and provisioned idle cells.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapacityBenchmarkObservation {
+    pub offered_per_second: Vec<u64>,
+    pub payload_bytes: BTreeMap<usize, u64>,
+    pub ingress_ms: BTreeMap<u64, u64>,
+    pub processing_ms: BTreeMap<u64, u64>,
+    pub completed_by_cell: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct CapacityBenchmarkResult {
+    pub observed_seconds: usize,
+    pub completed_messages: u64,
+    pub ingress_p99_ms: u64,
+    pub processing_p99_ms: u64,
+}
+
+/// Qualifies the standard R12 load run, not monthly availability. Histogram counts
+/// and cell completions must match the offered cohort; retries are not new offers.
+pub fn evaluate_capacity_benchmark(
+    observation: &CapacityBenchmarkObservation,
+) -> Result<CapacityBenchmarkResult, P4Error> {
+    use P4Error::InvalidCapacityBenchmark as Invalid;
+
+    let observed_seconds = observation.offered_per_second.len();
+    if observed_seconds < 3_600
+        || observation
+            .offered_per_second
+            .iter()
+            .any(|&rate| rate < 2_000)
+    {
+        return Err(Invalid(
+            "expected at least 2,000 messages in each of 3,600 consecutive seconds",
+        ));
+    }
+    let offered: u128 = observation
+        .offered_per_second
+        .iter()
+        .map(|&n| u128::from(n))
+        .sum();
+    let completed_messages =
+        u64::try_from(offered).map_err(|_| Invalid("message count overflow"))?;
+    if observation.payload_bytes.len() != 1
+        || observation.payload_bytes.get(&MAX_ENVELOPE_BYTES) != Some(&completed_messages)
+    {
+        return Err(Invalid("expected exactly 20 KiB for every offered message"));
+    }
+    let cells = &observation.completed_by_cell;
+    if cells.len() < 2
+        || cells.keys().any(|name| name.trim().is_empty())
+        || cells.values().map(|&n| u128::from(n)).sum::<u128>() != offered
+    {
+        return Err(Invalid(
+            "cell completions must account for every offered message across multiple cells",
+        ));
+    }
+    let n_cells = cells.len() as u128;
+    // Compare each cell's deviation from the mean without rounding at the 15% boundary.
+    if cells
+        .values()
+        .any(|&n| (u128::from(n) * n_cells).abs_diff(offered) * 100 > offered * 15)
+    {
+        return Err(Invalid("cell imbalance exceeds 15% of the mean"));
+    }
+
+    let p99 = |histogram: &BTreeMap<u64, u64>| -> Result<u64, P4Error> {
+        let count: u128 = histogram.values().map(|&n| u128::from(n)).sum();
+        if count != offered {
+            return Err(Invalid(
+                "latency histogram must account for every offered message",
+            ));
+        }
+        let rank = (offered * 99).div_ceil(100);
+        let mut cumulative = 0;
+        for (&ms, &n) in histogram {
+            cumulative += u128::from(n);
+            if cumulative >= rank {
+                return Ok(ms);
+            }
+        }
+        Err(Invalid("latency histogram is empty"))
+    };
+    let ingress_p99_ms = p99(&observation.ingress_ms)?;
+    let processing_p99_ms = p99(&observation.processing_ms)?;
+    if ingress_p99_ms > 500 || processing_p99_ms > 5_000 {
+        return Err(Invalid(
+            "p99 latency exceeds the ingress or processing threshold",
+        ));
+    }
+    Ok(CapacityBenchmarkResult {
+        observed_seconds,
+        completed_messages,
+        ingress_p99_ms,
+        processing_p99_ms,
+    })
 }
 
 fn percentile(sorted: &[u64], pct: usize) -> u64 {
@@ -1262,12 +1575,10 @@ mod tests {
             unauthenticated_tenant_hint: Some("edi_tenant_b"),
             raw_wire_bytes: &wire_bytes,
         };
-        let (verified, mdn) = verify_as2_and_parse_edifact(&agreements, &req).unwrap();
-        assert_eq!(verified.tenant, Tenant::A);
-        assert_eq!(verified.order, expected_order);
-        assert_eq!(mdn.disposition, MdnDisposition::Processed);
-        assert!(mdn.durable_receipt_committed);
-        assert_eq!(mdn.computed_mic_sha256, mic);
+        let verified = verify_as2_and_parse_edifact(&agreements, &req).unwrap();
+        assert_eq!(verified.tenant(), Tenant::A);
+        assert_eq!(verified.order(), &expected_order);
+        assert_eq!(verified.wire_sha256(), mic);
 
         // Mutating even a single trailing whitespace byte on the wire must fail MIC verification
         // and emit a negative MDN with `durable_receipt_committed == false`.
@@ -1315,7 +1626,9 @@ mod tests {
         // Business ORDRSP rejects the order on business grounds (e.g., out of stock),
         // while Transport MDN arrives confirming wire receipt:
         tracker.record_ack(AckAxis::BusinessOrdrsp, false).unwrap();
-        tracker.record_ack(AckAxis::TransportMdn, true).unwrap();
+        tracker
+            .record_ack(AckAxis::TransportMdn(tracker.transport_attempt()), true)
+            .unwrap();
         assert_eq!(tracker.business_ack, BusinessAckState::BusinessRejected);
         assert_eq!(tracker.transport_mdn_accepted, Some(true));
 
@@ -1441,7 +1754,7 @@ mod tests {
         );
 
         // §8 arithmetic sizing: 2,000 msg/s peak, 400 msg/s validated cell capacity, 60% headroom -> 240 msg/s effective -> 9 cells.
-        let eval = evaluate_capacity_and_slo(2_000, 400, 60, &samples);
+        let eval = summarize_capacity_samples(2_000, 400, 60, &samples);
         assert_eq!(eval.effective_cell_capacity_mps, 240);
         assert_eq!(eval.required_cells, 9);
         assert_eq!(eval.total_messages, 200);
@@ -1449,14 +1762,14 @@ mod tests {
         assert!(eval.ingress_p99_ms <= 500);
         assert!(eval.processing_p99_ms <= 5_000);
         assert_eq!(eval.max_cell_share_bps, 5_000);
-        assert!(eval.slo_passed);
+        assert!(eval.sample_latency_passed);
     }
 
     #[test]
     fn verifies_as2_and_ansi_x12_850_with_997_and_855_ack_axes() {
         let agreements = sample_agreements();
         let expected_order = Order {
-            message_key: "MSG_US_850_01".to_owned(),
+            message_key: "US850001".to_owned(),
             order_id: "PO_US_9001".to_owned(),
             quantity: 25,
             unit_price_minor: 4_995,
@@ -1484,11 +1797,9 @@ mod tests {
             unauthenticated_tenant_hint: Some("edi_tenant_b"),
             raw_wire_bytes: &wire_bytes,
         };
-        let (verified, mdn) = verify_as2_and_parse_order(&agreements, &req).unwrap();
-        assert_eq!(verified.tenant, Tenant::A);
-        assert_eq!(verified.order, expected_order);
-        assert_eq!(mdn.disposition, MdnDisposition::Processed);
-        assert!(mdn.durable_receipt_committed);
+        let verified = verify_as2_and_parse_order(&agreements, &req).unwrap();
+        assert_eq!(verified.tenant(), Tenant::A);
+        assert_eq!(verified.order(), &expected_order);
 
         // Verify X12 997 functional ACK and X12 855 business ACK state machine parity
         let mut tracker = MultiAxisDeliveryTracker::new(

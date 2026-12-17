@@ -7,10 +7,11 @@ use edi_local::{
     Tenant,
     domain::{self, DomainError, MAX_ENVELOPE_BYTES, Order},
     p4_protocol::{
-        AckAxis, As2InboundRequest, CapacitySample, CellControlPlane, DeliveryAxisState,
-        FairTenantScheduler, MdnDisposition, MultiAxisDeliveryTracker, P4Error, PartnerAgreement,
-        compute_mic_sha256, evaluate_capacity_and_slo, format_edifact_orders, format_x12_850,
-        parse_edifact_orders, parse_x12_850, verify_as2_and_parse_edifact,
+        AckAxis, As2InboundRequest, CapacityBenchmarkObservation, CapacitySample, CellControlPlane,
+        DeliveryAxisState, FairTenantScheduler, MultiAxisDeliveryTracker, P4Error,
+        PartnerAgreement, X12Envelope, X12Version, compute_mic_sha256, evaluate_capacity_benchmark,
+        format_edifact_orders, format_x12_850, format_x12_850_with_envelope, parse_edifact_orders,
+        parse_x12_850, summarize_capacity_samples, verify_as2_and_parse_edifact,
         verify_as2_and_parse_order, verify_as2_and_parse_x12_850,
     },
     p5_graph_ai::{
@@ -136,10 +137,12 @@ fn property_roundtrip_canonical_json_edifact_and_x12_850_across_generated_orders
     let agreements = sample_agreements();
 
     for case_idx in 0..250 {
-        let order = rng.gen_valid_order();
-        let sender = rng.gen_valid_key("SND_", 20);
-        let recipient = rng.gen_valid_key("RCV_", 20);
+        let mut order = rng.gen_valid_order();
+        order.message_key = format!("M{:08}", rng.next_u64() % 100_000_000);
+        let sender = rng.gen_valid_key("SND_", 15);
+        let recipient = rng.gen_valid_key("RCV_", 15);
         let interchange_ref = rng.gen_valid_key("IC_", 20);
+        let x12_control = format!("{:09}", rng.next_u64() % 1_000_000_000);
         let pad_choice = match case_idx % 4 {
             0 => None,
             1 => Some(1024),
@@ -182,7 +185,7 @@ fn property_roundtrip_canonical_json_edifact_and_x12_850_across_generated_orders
         );
 
         // 3. ANSI ASC X12 850 roundtrip
-        let x12_wire = format_x12_850(&sender, &recipient, &interchange_ref, &order, pad_choice)
+        let x12_wire = format_x12_850(&sender, &recipient, &x12_control, &order, pad_choice)
             .expect("format X12 850");
         if let Some(expected_len) = pad_choice {
             assert_eq!(x12_wire.len(), expected_len);
@@ -206,19 +209,19 @@ fn property_roundtrip_canonical_json_edifact_and_x12_850_across_generated_orders
                 unauthenticated_tenant_hint: Some("edi_tenant_b"),
                 raw_wire_bytes: wire,
             };
-            let (verified, mdn) =
+            let verified =
                 verify_as2_and_parse_order(&agreements, &req).expect("AS2 auto-detect parse");
-            assert_eq!(verified.tenant, Tenant::A);
-            assert_eq!(verified.order, order);
-            assert_eq!(mdn.disposition, MdnDisposition::Processed);
+            assert_eq!(verified.tenant(), Tenant::A);
+            assert_eq!(verified.order(), &order);
+            assert_eq!(verified.wire_sha256(), mic);
             if is_x12 {
-                let (v_x12, _) =
+                let v_x12 =
                     verify_as2_and_parse_x12_850(&agreements, &req).expect("explicit X12 parse");
-                assert_eq!(v_x12.order, order);
+                assert_eq!(v_x12.order(), &order);
             } else {
-                let (v_edi, _) = verify_as2_and_parse_edifact(&agreements, &req)
+                let v_edi = verify_as2_and_parse_edifact(&agreements, &req)
                     .expect("explicit EDIFACT parse");
-                assert_eq!(v_edi.order, order);
+                assert_eq!(v_edi.order(), &order);
             }
         }
     }
@@ -227,7 +230,7 @@ fn property_roundtrip_canonical_json_edifact_and_x12_850_across_generated_orders
 #[test]
 fn fuzz_smoke_and_counterexample_regressions_for_edifact_and_x12_parsers() {
     let sample_order = Order {
-        message_key: "MSG_FUZZ_01".to_owned(),
+        message_key: "MSGFUZ01".to_owned(),
         order_id: "ORD_FUZZ_01".to_owned(),
         quantity: 5,
         unit_price_minor: 1_200,
@@ -380,18 +383,14 @@ fn fuzz_smoke_and_counterexample_regressions_for_edifact_and_x12_parsers() {
         .is_err()
     );
 
-    // Counterexample 7: ISA / GS sender or recipient mismatch in X12 850
-    let x12_isa_gs_mismatch = String::from_utf8(valid_x12).unwrap().replace(
-        "GS*PO*PARTNER_A*HORIZON_EDI*",
-        "GS*PO*OTHER_PARTNER*HORIZON_EDI*",
-    );
-    assert!(
-        matches!(
-            parse_x12_850(x12_isa_gs_mismatch.as_bytes()),
-            Err(P4Error::InvalidX12("invalid GS functional group header"))
-        ),
-        "Mismatched ISA/GS sender must be rejected"
-    );
+    // ISA and GS are separate, but each control number must match its own trailer.
+    let x12_bad_ge = String::from_utf8(valid_x12)
+        .unwrap()
+        .replace("GE*1*000000901~", "GE*1*722~");
+    assert!(matches!(
+        parse_x12_850(x12_bad_ge.as_bytes()),
+        Err(P4Error::InvalidX12("GE functional group trailer mismatch"))
+    ));
 
     // Fuzz smoke: 1,000 deterministic arbitrary/mutated byte buffers must never panic
     let mut rng = DeterministicRng::new(0xF022_2026_1212);
@@ -404,11 +403,61 @@ fn fuzz_smoke_and_counterexample_regressions_for_edifact_and_x12_parsers() {
 }
 
 #[test]
+fn x12_standalone_5010_fixture_uses_fixed_isa_independent_group_and_decimal_price() {
+    let input = include_bytes!("../../fuzz/corpus/x12_850/5010.edi");
+    let order = parse_x12_850(input).unwrap();
+    assert_eq!(
+        order,
+        Order {
+            message_key: "0023".into(),
+            order_id: "PO8377".into(),
+            quantity: 3,
+            unit_price_minor: 1250,
+            total_minor: 3750,
+            currency: "USD".into(),
+        }
+    );
+    let fixture = std::str::from_utf8(input).unwrap();
+    for invalid in [
+        fixture.replace("BUYER          ", "BUYER"),
+        fixture.replace("*00501*", "*99999*"),
+        fixture.replace("GE*1*17~", "GE*1*000001987~"),
+        fixture.replace("EA*12.50~", "EA*12.501~"),
+    ] {
+        assert!(parse_x12_850(invalid.as_bytes()).is_err());
+    }
+
+    let output = format_x12_850_with_envelope(
+        &X12Envelope {
+            version: X12Version::V005010,
+            interchange_sender: "BUYER",
+            interchange_recipient: "SUPPLIER",
+            interchange_control: "000001987",
+            group_sender: "PURCHASING",
+            group_recipient: "FULFILLMENT",
+            group_control: "17",
+            date: "20261217",
+            time: "1200",
+        },
+        &order,
+        None,
+    )
+    .unwrap();
+    let wire = std::str::from_utf8(&output).unwrap();
+    assert_eq!(&wire.as_bytes()[104..106], b">~");
+    assert!(wire.contains("GS*PO*PURCHASING*FULFILLMENT*20261217*1200*17*X*005010~"));
+    assert!(wire.contains("PO1*1*3*EA*12.50~"));
+    assert!(wire.ends_with("GE*1*17~\nIEA*1*000001987~"));
+    assert_eq!(parse_x12_850(&output), Ok(order));
+}
+
+#[test]
 fn mutation_guard_ack_axes_prevent_downgrade_or_resend_after_functional_or_business_ack() {
     // Mutation target 1: Out-of-order functional ACK (`CONTRL` or `997`) arrives while transport is `Unknown`,
     // followed by a late negative `TransportMdn`. Must reject with `AckConflict` and keep `TransportConfirmed`.
     let mut tracker =
         MultiAxisDeliveryTracker::new(Tenant::A, "order-v1", "MSG_MUT_01", "DELIV_01", false);
+    let transport = AckAxis::TransportMdn(tracker.transport_attempt());
     tracker.mark_transport_uncertain();
     assert_eq!(tracker.delivery_state, DeliveryAxisState::Unknown);
     assert_eq!(
@@ -428,7 +477,7 @@ fn mutation_guard_ack_axes_prevent_downgrade_or_resend_after_functional_or_busin
 
     // Late negative MDN contradicts functional ACK and must NOT downgrade state to Retryable
     assert_eq!(
-        tracker.record_ack(AckAxis::TransportMdn, false),
+        tracker.record_ack(transport, false),
         Err(P4Error::AckConflict)
     );
     assert_eq!(
@@ -447,29 +496,69 @@ fn mutation_guard_ack_axes_prevent_downgrade_or_resend_after_functional_or_busin
 
     // Late positive MDN is consistent and succeeds
     tracker
-        .record_ack(AckAxis::TransportMdn, true)
+        .record_ack(transport, true)
         .expect("consistent late positive MDN");
     assert_eq!(tracker.transport_mdn_accepted, Some(true));
 
-    // Mutation target 2: Retryable -> Queued clears transport_mdn_accepted so subsequent attempt can record new MDN
     let mut retry_tracker =
         MultiAxisDeliveryTracker::new(Tenant::A, "order-v1", "MSG_MUT_02", "DELIV_02", false);
+    let first = AckAxis::TransportMdn(retry_tracker.transport_attempt());
     retry_tracker
-        .record_ack(AckAxis::TransportMdn, false)
+        .record_ack(first, false)
         .expect("negative MDN enters Retryable");
     assert_eq!(retry_tracker.delivery_state, DeliveryAxisState::Retryable);
     retry_tracker
         .request_resend(false)
         .expect("Retryable allows resend");
     assert_eq!(retry_tracker.delivery_state, DeliveryAxisState::Queued);
+    retry_tracker.record_ack(first, false).unwrap();
+    assert_eq!(retry_tracker.delivery_state, DeliveryAxisState::Queued);
+    let second = AckAxis::TransportMdn(retry_tracker.start_retry().unwrap());
+    assert_eq!(retry_tracker.delivery_state, DeliveryAxisState::Sending);
+    assert_eq!(
+        retry_tracker.record_ack(first, false),
+        Err(P4Error::StaleDeliveryAttempt)
+    );
     assert_eq!(retry_tracker.transport_mdn_accepted, None);
     retry_tracker
-        .record_ack(AckAxis::TransportMdn, true)
+        .record_ack(second, true)
         .expect("second attempt records positive MDN without false AckConflict");
     assert_eq!(
         retry_tracker.delivery_state,
         DeliveryAxisState::TransportConfirmed
     );
+
+    let mut queued =
+        MultiAxisDeliveryTracker::new(Tenant::A, "order-v1", "MSG_MUT_03", "DELIV_03", true);
+    queued.mark_transport_uncertain();
+    queued.request_resend(false).unwrap();
+    queued
+        .record_ack(AckAxis::TransportMdn(queued.transport_attempt()), true)
+        .unwrap();
+    assert_eq!(queued.delivery_state, DeliveryAxisState::TransportConfirmed);
+    assert_eq!(queued.start_retry(), Err(P4Error::UnsafeAutoResend));
+}
+
+#[test]
+fn identical_downstream_acks_are_idempotent_and_conflicting_acks_do_not_requeue() {
+    for axis in [AckAxis::FunctionalX12_997, AckAxis::BusinessX12_855] {
+        let mut tracker =
+            MultiAxisDeliveryTracker::new(Tenant::A, "order-v1", "MSG_ACK", "DELIV_ACK", true);
+        tracker.mark_transport_uncertain();
+        tracker.request_resend(false).unwrap();
+        tracker.record_ack(axis, false).unwrap();
+        tracker.record_ack(axis, false).unwrap();
+        assert_eq!(tracker.record_ack(axis, true), Err(P4Error::AckConflict));
+        assert_eq!(
+            tracker.delivery_state,
+            DeliveryAxisState::TransportConfirmed
+        );
+        assert_eq!(tracker.start_retry(), Err(P4Error::UnsafeAutoResend));
+        assert_eq!(
+            tracker.record_ack(AckAxis::TransportMdn(tracker.transport_attempt()), false),
+            Err(P4Error::AckConflict)
+        );
+    }
 }
 
 #[test]
@@ -556,19 +645,19 @@ fn mutation_guard_capacity_slo_and_fair_scheduler_boundaries() {
     ];
 
     // Exact boundary: ingress_p99 == 500 and processing_p99 == 5_000 must pass SLO
-    let eval_exact = evaluate_capacity_and_slo(1_400, 1_000, 70, &samples);
-    assert!(eval_exact.slo_passed);
+    let eval_exact = summarize_capacity_samples(1_400, 1_000, 70, &samples);
+    assert!(eval_exact.sample_latency_passed);
     assert_eq!(eval_exact.effective_cell_capacity_mps, 700);
     assert_eq!(eval_exact.required_cells, 2);
 
     // 1ms over boundary: ingress_p99 == 501 must fail SLO
     let mut breached = samples.clone();
     breached[1].ingress_latency_ms = 501;
-    let eval_breached = evaluate_capacity_and_slo(1_400, 1_000, 70, &breached);
-    assert!(!eval_breached.slo_passed);
+    let eval_breached = summarize_capacity_samples(1_400, 1_000, 70, &breached);
+    assert!(!eval_breached.sample_latency_passed);
 
     // Large capacity values must not overflow usize when multiplying by headroom_pct
-    let large_eval = evaluate_capacity_and_slo(usize::MAX / 2, usize::MAX / 2, 80, &samples);
+    let large_eval = summarize_capacity_samples(usize::MAX / 2, usize::MAX / 2, 80, &samples);
     assert!(large_eval.effective_cell_capacity_mps > 0);
     assert!(large_eval.required_cells >= 1);
 
@@ -584,6 +673,66 @@ fn mutation_guard_capacity_slo_and_fair_scheduler_boundaries() {
     assert!(scheduler.admit("edi_tenant_b", b"msg-b1").is_ok());
     scheduler.reset_window();
     assert!(scheduler.admit("edi_tenant_a", b"msg-3").is_ok());
+}
+
+#[test]
+fn capacity_benchmark_requires_a_consistent_full_window_and_exact_thresholds() {
+    let total = 7_200_000;
+    let mut observation = CapacityBenchmarkObservation {
+        offered_per_second: vec![2_000; 3_600],
+        payload_bytes: BTreeMap::from([(MAX_ENVELOPE_BYTES, total)]),
+        ingress_ms: BTreeMap::from([(500, 7_128_000), (501, 72_000)]),
+        processing_ms: BTreeMap::from([(5_000, total)]),
+        completed_by_cell: BTreeMap::from([("A".into(), 4_140_000), ("B".into(), 3_060_000)]),
+    };
+    let report = evaluate_capacity_benchmark(&observation).unwrap();
+    assert_eq!(report.completed_messages, total);
+    assert_eq!(report.ingress_p99_ms, 500);
+    assert_eq!(report.processing_p99_ms, 5_000);
+
+    let mut longer = observation.clone();
+    longer.offered_per_second.push(2_004);
+    longer
+        .payload_bytes
+        .insert(MAX_ENVELOPE_BYTES, total + 2_004);
+    longer.ingress_ms = BTreeMap::from([(499, total + 2_004)]);
+    longer.processing_ms = BTreeMap::from([(4_999, total + 2_004)]);
+    longer.completed_by_cell = BTreeMap::from([("A".into(), 3_601_002), ("B".into(), 3_601_002)]);
+    assert_eq!(
+        evaluate_capacity_benchmark(&longer)
+            .unwrap()
+            .observed_seconds,
+        3_601
+    );
+
+    let too_short = CapacityBenchmarkObservation {
+        offered_per_second: vec![1],
+        payload_bytes: BTreeMap::from([(1, 1)]),
+        ingress_ms: BTreeMap::from([(1, 1)]),
+        processing_ms: BTreeMap::from([(1, 1)]),
+        completed_by_cell: BTreeMap::from([("A".into(), 1)]),
+    };
+    assert!(evaluate_capacity_benchmark(&too_short).is_err());
+    observation.offered_per_second[..2].copy_from_slice(&[1_999, 2_001]);
+    assert!(evaluate_capacity_benchmark(&observation).is_err());
+    observation.offered_per_second[..2].fill(2_000);
+    observation.payload_bytes = BTreeMap::from([(1, total)]);
+    assert!(evaluate_capacity_benchmark(&observation).is_err());
+    observation.payload_bytes = BTreeMap::from([(MAX_ENVELOPE_BYTES, total)]);
+    let mut single_cell = observation.clone();
+    single_cell.completed_by_cell = BTreeMap::from([("A".into(), total)]);
+    assert!(evaluate_capacity_benchmark(&single_cell).is_err());
+    observation.processing_ms = BTreeMap::from([(5_000, total - 1)]);
+    assert!(evaluate_capacity_benchmark(&observation).is_err());
+    observation.processing_ms = BTreeMap::from([(5_001, total)]);
+    assert!(evaluate_capacity_benchmark(&observation).is_err());
+    observation.processing_ms = BTreeMap::from([(5_000, total)]);
+    observation.ingress_ms = BTreeMap::from([(501, total)]);
+    assert!(evaluate_capacity_benchmark(&observation).is_err());
+    observation.ingress_ms = BTreeMap::from([(500, total)]);
+    observation.completed_by_cell =
+        BTreeMap::from([("A".into(), 4_140_001), ("B".into(), 3_059_999)]);
+    assert!(evaluate_capacity_benchmark(&observation).is_err());
 }
 
 #[test]
