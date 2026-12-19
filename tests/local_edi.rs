@@ -8,6 +8,10 @@ use std::sync::{Arc, Barrier};
 use std::{fs, thread, time::Duration};
 use tempfile::TempDir;
 
+#[path = "local_edi/as2_mdn.rs"]
+mod as2_mdn;
+#[path = "local_edi/capacity.rs"]
+mod capacity;
 #[path = "local_edi/cloud_boundaries.rs"]
 mod cloud_boundaries;
 #[cfg(feature = "partner-https")]

@@ -15,12 +15,17 @@ case $#:${1:-} in
         --skip restored_ledger_suppresses_restarts_and_exposes_late_confirmation
       ) ;;
   1:--lean)
+    command -v python3 >/dev/null || { echo 'Python 3 is required for the R12 log sort test.' >&2; exit 1; }
     if ! "${LEAN_BIN:-lean}" --version | grep -Eq 'version 4\.19\.0(,| )'; then
       echo 'Lean 4.19.0 is required for --lean; set LEAN_BIN to the pinned binary.' >&2
       exit 1
     fi
     export LEAN_BIN=${LEAN_BIN:-lean}
-    rust_test_args=(--skip restored_ledger_suppresses_restarts_and_exposes_late_confirmation)
+    cargo_args=(--features partner-https)
+    rust_test_args=(
+      --skip restored_ledger_suppresses_restarts_and_exposes_late_confirmation
+      --skip synthetic_delivery_correlates_ack_and_never_resends_on_lost_response
+    )
     ;;
   1:--service-bus|1:--p2-delivery)
     if ! command -v python3 >/dev/null; then
@@ -331,6 +336,9 @@ if [[ ${1:-} == --p3-recovery ]]; then
 else
   psql_lab -U edi_bootstrap -d postgres -c 'CREATE DATABASE edi_local' >/dev/null
   psql_lab -U edi_bootstrap -d edi_local -f db/migrations/0001_local_edi.sql >/dev/null
+  if [[ $# == 0 || ${1:-} == --lean ]]; then
+    psql_lab -U edi_bootstrap -d edi_local -f db/migrations/0002_r12_ready_inbox.sql >/dev/null
+  fi
 fi
 EDI_PG_SOCKET="$work" cargo test --locked ${cargo_args[@]+"${cargo_args[@]}"} --test local_edi -- \
   --ignored --test-threads=1 ${rust_test_args[@]+"${rust_test_args[@]}"} | tee "$work/rust-tests.log"

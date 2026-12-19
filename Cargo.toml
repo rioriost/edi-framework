@@ -34,7 +34,7 @@ horizondb = [
 p3-edi-ha-diagnostics = ["horizondb", "azure-blob"]
 p3-pitr-fixture = ["horizondb"]
 p3-sql-observer = ["horizondb"]
-partner-https = ["dep:libc", "dep:reqwest", "tokio/time"]
+partner-https = ["dep:libc", "dep:reqwest", "tokio/sync", "tokio/time"]
 service-bus = ["tokio/io-util", "tokio/process", "tokio/time"]
 
 [[bin]]
@@ -50,6 +50,11 @@ required-features = ["horizondb", "azure-blob"]
 [[bin]]
 name = "edi-p2-dispatch"
 path = "src/bin/edi-p2-dispatch.rs"
+required-features = ["partner-https"]
+
+[[bin]]
+name = "edi-r12-load"
+path = "src/bin/edi-r12-load.rs"
 required-features = ["partner-https"]
 
 [[bin]]
@@ -71,10 +76,12 @@ required-features = ["p3-pitr-fixture"]
 async-trait = { version = "0.1", optional = true }
 axum = "0.8"
 axum-server = { version = "0.8", features = ["tls-rustls"] }
+base64 = "0.23"
 azure_core = { version = "1.1", default-features = false, features = ["reqwest", "tokio"], optional = true }
 azure_identity = { version = "1.0", default-features = false, features = ["tokio"], optional = true }
 azure_storage_blob = { version = "1.1", default-features = false, features = ["tokio"], optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }
+getrandom = "0.4"
 http-body-util = "0.1"
 libc = { version = "0.2", optional = true }
 postgres = "0.19"
@@ -86,9 +93,12 @@ sha2 = "0.10"
 subtle = "2"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 tokio-postgres-rustls = { version = "0.14", default-features = false, optional = true }
 tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

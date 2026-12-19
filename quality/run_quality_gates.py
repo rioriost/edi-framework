@@ -17,6 +17,7 @@ from quality.check_quality_gates import (
     REPO_ROOT,
     GateResult,
     build_evidence_manifest,
+    evidence_checkout,
     validate_evidence_manifest_dict,
 )
 from quality.shared_helpers import atomic_write_json, loads_strict_json, sha256_hex
@@ -121,6 +122,7 @@ def formal_command(jar: Path, out: Path, config: str, module: str) -> list[str]:
 
 def run(mode: str, output: Path, base: str) -> int:
     root = REPO_ROOT
+    checkout_at_start = evidence_checkout(root)
     output.mkdir(parents=True, exist_ok=False)
     results: list[GateResult] = []
 
@@ -218,6 +220,9 @@ def run(mode: str, output: Path, base: str) -> int:
             check("tlc_no_settlement", formal_command(jar, output, "LocalEdiNoSettlement", "LocalEdiProgress"))
 
     manifest = build_evidence_manifest(root, mode, results)
+    if checkout_at_start != (manifest["git_commit"], manifest["git_tree_dirty"]):
+        print("Checkout revision or dirty status changed while running quality gates.", file=sys.stderr)
+        return 1
     if errors := validate_evidence_manifest_dict(manifest, root):
         print("\n".join(errors), file=sys.stderr)
         return 1

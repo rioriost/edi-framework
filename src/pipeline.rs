@@ -1,8 +1,20 @@
 use crate::p4_protocol::{self, As2Mdn, P4Error, VerifiedAs2Envelope};
-use crate::{BrokerDelivery, BrokerReceiver, ConsumeOutcome, OutboxMessage, RawStore, domain, raw};
+use crate::{
+    BrokerDelivery, BrokerReceiver, ConsumeOutcome, OutboxMessage, RawStore,
+    capacity_trace::{
+        ApplyTimeline, CapacityRun, CapacityTrace, IngressTiming, LocalRawLoadTimeline,
+        RawStoreSpan, ReceiptEvidenceTiming, WorkerApplyTiming, WorkerCommitWriter,
+        WorkerGapTiming,
+    },
+    domain, raw,
+};
 use postgres::{Client, Config, NoTls, Transaction};
 use serde::{Deserialize, Serialize};
-use std::{io, path::Path, time::Duration};
+use std::{
+    io,
+    path::Path,
+    time::{Duration, Instant, SystemTime},
+};
 use thiserror::Error;
 
 #[cfg(feature = "p3-pitr-fixture")]
@@ -55,6 +67,16 @@ pub enum Error {
     Serialization(#[from] serde_json::Error),
     #[error("the claim is expired or has been replaced")]
     StaleClaim,
+    #[error(
+        "the R12 benchmark inbox index edi.r12_inbox_ready is missing, invalid, or differs from migration 0002_r12_ready_inbox.sql"
+    )]
+    CapacityIndex,
+    #[error("invalid R12 worker plan: {0}")]
+    CapacityPlan(#[source] io::Error),
+    #[error("an R12 synthetic order was rejected")]
+    CapacityRejected,
+    #[error("R12 worker evidence failed: {0}")]
+    CapacityEvidence(#[source] io::Error),
     #[error("the broker event has no corresponding outbox entry")]
     MissingEvent,
     #[error("invalid broker message")]
@@ -174,8 +196,29 @@ impl Session {
         store: &(impl RawStore + ?Sized),
         bytes: &[u8],
     ) -> Result<Receipt, Error> {
+        self.receive_order_with_trace(store, bytes, None)
+            .map(|(receipt, _)| receipt)
+    }
+
+    pub fn receive_with_capacity_trace(
+        &mut self,
+        store: &(impl RawStore + ?Sized),
+        bytes: &[u8],
+        trace: &CapacityTrace,
+        timing: IngressTiming,
+    ) -> Result<(Receipt, Option<ReceiptEvidenceTiming>), Error> {
+        self.receive_order_with_trace(store, bytes, Some((trace, timing)))
+    }
+
+    fn receive_order_with_trace(
+        &mut self,
+        store: &(impl RawStore + ?Sized),
+        bytes: &[u8],
+        trace: Option<(&CapacityTrace, IngressTiming)>,
+    ) -> Result<(Receipt, Option<ReceiptEvidenceTiming>), Error> {
         let order = domain::parse_order(bytes)?;
-        self.receive_order_with_store(store, bytes, &order.message_key, &raw::digest(bytes))
+        let hash = raw::digest(bytes);
+        self.receive_order_with_store(store, bytes, &order.message_key, &hash, trace)
     }
 
     /// Returns a positive unsigned disposition only after the exact wire bytes and
@@ -189,11 +232,12 @@ impl Session {
         if envelope.agreement_id() != "order-v1" {
             return Err(Error::InvalidInput);
         }
-        let receipt = self.receive_order_with_store(
+        let (receipt, _) = self.receive_order_with_store(
             store,
             envelope.raw_wire_bytes(),
             &envelope.order().message_key,
             envelope.wire_sha256(),
+            None,
         )?;
         Ok((
             receipt,
@@ -207,8 +251,21 @@ impl Session {
         bytes: &[u8],
         message_key: &str,
         hash: &str,
-    ) -> Result<Receipt, Error> {
-        store.store(self.tenant, hash, bytes)?;
+        trace: Option<(&CapacityTrace, IngressTiming)>,
+    ) -> Result<(Receipt, Option<ReceiptEvidenceTiming>), Error> {
+        let trace = trace.filter(|(trace, _)| trace.matches(message_key));
+        let raw_span = if trace.is_some() {
+            let start = Instant::now();
+            let local = store.store_for_capacity(self.tenant, hash, bytes)?;
+            Some(RawStoreSpan {
+                start,
+                end: Instant::now(),
+                local,
+            })
+        } else {
+            store.store(self.tenant, hash, bytes)?;
+            None
+        };
         let tenant = self.tenant.role();
         let mut tx = self.tx()?;
         let inserted = tx.execute(
@@ -239,7 +296,23 @@ impl Session {
             }
         };
         tx.commit()?;
-        Ok(result)
+        let mut evidence = None;
+        if result == Receipt::Stored
+            && let Some(((trace, timing), raw_span)) = trace.zip(raw_span)
+        {
+            match trace.receipt(
+                self.tenant,
+                message_key,
+                hash,
+                bytes.len(),
+                timing,
+                raw_span,
+            ) {
+                Ok(timing) => evidence = Some(timing),
+                Err(error) => eprintln!("R12 receipt evidence write failed after commit: {error}"),
+            }
+        }
+        Ok((result, evidence))
     }
 
     pub fn claim(&mut self, key: &str, lease: Duration) -> Result<Option<Claim>, Error> {
@@ -274,6 +347,158 @@ impl Session {
         self.apply_with_store(root, claim)
     }
 
+    pub fn apply_with_capacity_trace(
+        &mut self,
+        store: &(impl RawStore + ?Sized),
+        claim: &Claim,
+        trace: &CapacityTrace,
+    ) -> Result<bool, Error> {
+        let applied = self.apply_with_store(store, claim)?;
+        if applied
+            && trace.matches(&claim.key)
+            && let Err(error) = trace.commit(claim.tenant, &claim.key, &claim.hash, None)
+        {
+            eprintln!("R12 apply evidence write failed after commit: {error}");
+        }
+        Ok(applied)
+    }
+
+    /// Process a single synthetic driver cohort on one tenant connection until the budget
+    /// expires. A claim already started may finish after the budget.
+    pub fn drain_capacity_driver(
+        &mut self,
+        store: &(impl RawStore + ?Sized),
+        trace: &CapacityTrace,
+        plan: &CapacityRun,
+        driver_id: &str,
+        budget: Duration,
+    ) -> Result<u64, Error> {
+        // PostgreSQL 17's non-pretty deparse of migration 0002_r12_ready_inbox.sql.
+        const READY_INDEX: &str = concat!(
+            "CREATE INDEX r12_inbox_ready ON edi.inbox USING btree ",
+            "(tenant_id, message_key COLLATE \"C\") WHERE ",
+            "((agreement_id = 'order-v1'::text) AND ",
+            "(state = ANY (ARRAY['pending'::text, 'leased'::text])))",
+        );
+
+        if budget.is_zero() || budget > Duration::from_secs(3_900) {
+            return Err(Error::InvalidInput);
+        }
+        let (lower, upper) = plan
+            .claim_bounds(trace, self.tenant, driver_id)
+            .map_err(Error::CapacityPlan)?;
+        let mut preflight = self.db.transaction()?;
+        preflight.batch_execute("SET LOCAL search_path = pg_catalog")?;
+        let indexed: bool = preflight
+            .query_one(
+                "SELECT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_index
+                WHERE indexrelid = pg_catalog.to_regclass('edi.r12_inbox_ready')
+                  AND indrelid = pg_catalog.to_regclass('edi.inbox')
+                  AND indisvalid AND indisready AND indislive
+                  AND pg_catalog.pg_get_indexdef(indexrelid) = $1
+             )",
+                &[&READY_INDEX],
+            )?
+            .get(0);
+        preflight.commit()?;
+        if !indexed {
+            return Err(Error::CapacityIndex);
+        }
+        trace
+            .with_commit_writer(|writer| {
+                self.drain_claim_range(store, writer, &lower, &upper, budget)
+            })
+            .map_err(Error::CapacityEvidence)?
+    }
+
+    fn drain_claim_range(
+        &mut self,
+        store: &(impl RawStore + ?Sized),
+        writer: WorkerCommitWriter<'_>,
+        lower: &str,
+        upper: &str,
+        budget: Duration,
+    ) -> Result<u64, Error> {
+        const LEASE_MS: i64 = 30_000;
+        const POLL_INTERVAL: Duration = Duration::from_millis(25);
+        let deadline = Instant::now() + budget;
+        let mut applied = 0;
+        let mut since_previous: Option<WorkerGapTiming> = None;
+        while Instant::now() < deadline {
+            let tenant = self.tenant;
+            let started_at = SystemTime::now();
+            let claim_started = Instant::now();
+            let mut tx = self.tx()?;
+            let claim = tx
+                .query_opt(
+                    "WITH candidate AS (
+                    SELECT message_key FROM edi.inbox
+                    WHERE tenant_id=$1 AND agreement_id='order-v1'
+                      AND state IN ('pending','leased')
+                      AND (state='pending' OR lease_until <= clock_timestamp())
+                      AND message_key COLLATE \"C\" BETWEEN $2 AND $3
+                      AND length(message_key) = length($2)
+                      AND right(message_key, 7) ~ '^[0-9]{7}$'
+                    ORDER BY message_key COLLATE \"C\"
+                    LIMIT 1 FOR UPDATE SKIP LOCKED
+                 )
+                 UPDATE edi.inbox AS inbox SET state='leased', fence=fence+1,
+                    lease_until=clock_timestamp() + $4::bigint * interval '1 millisecond'
+                 FROM candidate WHERE inbox.tenant_id=$1 AND inbox.agreement_id='order-v1'
+                    AND inbox.message_key=candidate.message_key
+                 RETURNING inbox.message_key, inbox.fence, inbox.raw_hash",
+                    &[&tenant.role(), &lower, &upper, &LEASE_MS],
+                )?
+                .map(|row| Claim {
+                    tenant,
+                    key: row.get(0),
+                    fence: row.get(1),
+                    hash: row.get(2),
+                });
+            let claim_committing = Instant::now();
+            tx.commit()?;
+            let claimed = Instant::now();
+            let Some(claim) = claim else {
+                std::thread::sleep(
+                    POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+                );
+                if let Some(gap) = &mut since_previous {
+                    gap.record_empty(claim_started, claimed, Instant::now())
+                        .map_err(Error::CapacityEvidence)?;
+                }
+                continue;
+            };
+            let (order_applied, apply) = self.apply_order(
+                &claim,
+                |tenant, hash| store.load_for_capacity(tenant, hash),
+                Instant::now,
+            )?;
+            if !order_applied {
+                return Err(Error::CapacityRejected);
+            }
+            let evidence_started = Instant::now();
+            writer
+                .commit(
+                    tenant,
+                    &claim.key,
+                    &claim.hash,
+                    WorkerApplyTiming {
+                        started_at,
+                        claim_started,
+                        claim_committing,
+                        claimed,
+                        apply,
+                        since_previous,
+                    },
+                )
+                .map_err(Error::CapacityEvidence)?;
+            since_previous = Some(WorkerGapTiming::new(evidence_started, Instant::now()));
+            applied += 1;
+        }
+        Ok(applied)
+    }
+
     #[cfg(all(feature = "horizondb", feature = "azure-blob"))]
     pub fn claim_and_apply_with_store(
         &mut self,
@@ -291,8 +516,23 @@ impl Session {
         store: &(impl RawStore + ?Sized),
         claim: &Claim,
     ) -> Result<bool, Error> {
+        self.apply_order(
+            claim,
+            |tenant, hash| store.load(tenant, hash).map(|bytes| (bytes, None)),
+            || (),
+        )
+        .map(|(applied, _)| applied)
+    }
+
+    fn apply_order<T>(
+        &mut self,
+        claim: &Claim,
+        load: impl FnOnce(Tenant, &str) -> Result<(Vec<u8>, Option<LocalRawLoadTimeline<T>>), Error>,
+        stamp: impl Fn() -> T,
+    ) -> Result<(bool, ApplyTimeline<T>), Error> {
         self.ensure_tenant(claim.tenant)?;
-        let bytes = store.load(claim.tenant, &claim.hash)?;
+        let (bytes, local_raw_load) = load(claim.tenant, &claim.hash)?;
+        let loaded = stamp();
         if bytes.len() > domain::MAX_ENVELOPE_BYTES || raw::digest(&bytes) != claim.hash {
             return Err(Error::RawMismatch);
         }
@@ -305,6 +545,7 @@ impl Session {
         }
         let payload = serde_json::to_vec(&order)?;
         let tenant = self.tenant.role();
+        let prepared = stamp();
         let mut tx = self.tx()?;
         let locked = tx.query_opt(
             "SELECT 1 FROM edi.inbox
@@ -356,8 +597,17 @@ impl Session {
             tx.rollback()?;
             return Err(Error::StaleClaim);
         }
+        let committing = stamp();
         tx.commit()?;
-        Ok(applied)
+        Ok((
+            applied,
+            ApplyTimeline {
+                loaded,
+                prepared,
+                committing,
+                local_raw_load,
+            },
+        ))
     }
 
     /// `send` must return success only after the broker accepts the message.

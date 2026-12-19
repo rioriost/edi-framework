@@ -13,7 +13,11 @@ use axum_server::tls_rustls::{RustlsConfig, from_tcp_rustls};
 #[cfg(feature = "p3-edi-ha-diagnostics")]
 use edi_local::P3HaDiagnostics;
 use edi_local::{
-    Acknowledgment, DeploymentProfile, Error, Receipt, Session, TenancyMode, Tenant,
+    Acknowledgment, DeploymentProfile, Error, RawStore, Receipt, Session, ShardedRawStore,
+    TenancyMode, Tenant,
+    capacity_trace::{
+        CapacityTrace, IngressStart, IngressTiming, RECEIPT_TIMING_HEADER, ReceiptEvidenceTiming,
+    },
     domain::{DomainError, MAX_ENVELOPE_BYTES},
 };
 #[cfg(all(feature = "horizondb", feature = "azure-blob"))]
@@ -31,8 +35,12 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
+    time::Instant,
 };
 use subtle::ConstantTimeEq;
+
+#[path = "edi_local_gateway/as2.rs"]
+mod as2;
 
 #[cfg(feature = "p3-edi-ha-diagnostics")]
 #[path = "edi_p2_apply/held_credentials.rs"]
@@ -41,8 +49,8 @@ mod held_credentials;
 const TOKEN_BYTES: usize = 64;
 const MAX_ACK_BYTES: usize = 1024;
 const HELD_FLAG: &str = "--p3-held-credentials-stdin";
-const LOCAL_USAGE: &str =
-    "usage: edi-local-gateway SOCKET_DIR RAW_ROOT TLS_CERT_PEM TLS_KEY_PEM CREDENTIALS_JSON";
+const SHARDED_FLAG: &str = "--r12-local-sharded";
+const LOCAL_USAGE: &str = "usage: edi-local-gateway [--r12-local-sharded] SOCKET_DIR RAW_ROOT TLS_CERT_PEM TLS_KEY_PEM CREDENTIALS_JSON";
 #[cfg(all(feature = "horizondb", feature = "azure-blob"))]
 const AZURE_USAGE: &str = "usage: edi-local-gateway --azure-p2 {a|b} WRITER_FQDN DB_CA_PEM DB_UAMI_CLIENT_ID BLOB_ACCOUNT BLOB_UAMI_CLIENT_ID TLS_CERT_PEM TLS_KEY_PEM CREDENTIALS_JSON";
 #[cfg(feature = "p3-edi-ha-diagnostics")]
@@ -57,11 +65,13 @@ struct CredentialFile {
     tenant_b: String,
     partner_a: Option<String>,
     partner_b: Option<String>,
+    as2: Option<as2::Config>,
 }
 
 struct Credentials {
     orders: TokenPair,
     partners: Option<TokenPair>,
+    as2: Option<as2::Route>,
 }
 
 struct TokenPair {
@@ -93,6 +103,7 @@ impl Credentials {
             tenant_b,
             partner_a,
             partner_b,
+            as2,
         } = serde_json::from_slice(json).ok()?;
         let orders = TokenPair::parse(tenant_a, tenant_b)?;
         let partners = match (partner_a, partner_b) {
@@ -109,7 +120,15 @@ impl Credentials {
             }
             _ => return None,
         };
-        Some(Self { orders, partners })
+        let as2 = match as2 {
+            Some(config) => Some(config.into_route(&orders, partners.as_ref())?),
+            None => None,
+        };
+        Some(Self {
+            orders,
+            partners,
+            as2,
+        })
     }
 }
 
@@ -124,8 +143,7 @@ impl TokenPair {
     }
 
     fn authenticate(&self, headers: &HeaderMap) -> Option<Tenant> {
-        let value = single_header(headers, AUTHORIZATION)?.as_bytes();
-        self.tenant(value.strip_prefix(b"Bearer ")?.try_into().ok()?)
+        self.tenant(bearer(headers)?)
     }
 
     fn tenant(&self, supplied: &[u8; TOKEN_BYTES]) -> Option<Tenant> {
@@ -137,6 +155,11 @@ impl TokenPair {
             _ => None,
         }
     }
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&[u8; TOKEN_BYTES]> {
+    let value = single_header(headers, AUTHORIZATION)?.as_bytes();
+    value.strip_prefix(b"Bearer ")?.try_into().ok()
 }
 
 fn token(value: String) -> Option<[u8; TOKEN_BYTES]> {
@@ -175,6 +198,7 @@ fn is_json(headers: &HeaderMap) -> bool {
 struct Gateway {
     backend: Backend,
     credentials: Credentials,
+    capacity_trace: Option<CapacityTrace>,
     #[cfg(feature = "p3-edi-ha-diagnostics")]
     held: Option<HeldAdmission>,
 }
@@ -344,6 +368,10 @@ enum Backend {
         socket_dir: PathBuf,
         raw_root: PathBuf,
     },
+    LocalSharded {
+        socket_dir: PathBuf,
+        store: ShardedRawStore,
+    },
     #[cfg(all(feature = "horizondb", feature = "azure-blob"))]
     Azure {
         tenant: Tenant,
@@ -362,7 +390,7 @@ enum Backend {
 impl Backend {
     fn allows(&self, _tenant: Tenant) -> bool {
         match self {
-            Self::Local { .. } => true,
+            Self::Local { .. } | Self::LocalSharded { .. } => true,
             #[cfg(all(feature = "horizondb", feature = "azure-blob"))]
             Self::Azure { tenant, .. } => *tenant == _tenant,
             #[cfg(feature = "p3-edi-ha-diagnostics")]
@@ -375,7 +403,9 @@ impl Backend {
             return Err(Error::WrongTenant);
         }
         match self {
-            Self::Local { socket_dir, .. } => Session::connect(socket_dir, tenant),
+            Self::Local { socket_dir, .. } | Self::LocalSharded { socket_dir, .. } => {
+                Session::connect(socket_dir, tenant)
+            }
             #[cfg(all(feature = "horizondb", feature = "azure-blob"))]
             Self::Azure { db, .. } => db.connect(),
             #[cfg(feature = "p3-edi-ha-diagnostics")]
@@ -383,14 +413,21 @@ impl Backend {
         }
     }
 
-    fn receive(&self, tenant: Tenant, bytes: &[u8]) -> Result<Receipt, Error> {
+    fn receive(
+        &self,
+        tenant: Tenant,
+        bytes: &[u8],
+        trace: Option<(&CapacityTrace, IngressStart)>,
+    ) -> Result<(Receipt, Option<ReceiptEvidenceTiming>), Error> {
         #[cfg(feature = "p3-edi-ha-diagnostics")]
         if let Self::Held { db, ingress } = self {
             let (store, diagnostics) = ingress
                 .as_ref()
                 .filter(|_| self.allows(tenant))
                 .ok_or(Error::WrongTenant)?;
-            return diagnostics.receive_order(db, store, bytes);
+            return diagnostics
+                .receive_order(db, store, bytes)
+                .map(|receipt| (receipt, None));
         }
         #[cfg(feature = "p3-edi-ha-diagnostics")]
         if let Self::Azure {
@@ -401,16 +438,39 @@ impl Backend {
         } = self
             && self.allows(tenant)
         {
-            return diagnostics.receive_order(db, store, bytes);
+            return diagnostics
+                .receive_order(db, store, bytes)
+                .map(|receipt| (receipt, None));
         }
+        let connecting = trace.map(|_| Instant::now());
         let mut session = self.connect(tenant)?;
+        let trace = trace
+            .zip(connecting)
+            .map(|((trace, accepted), start)| (trace, accepted.connected(start)));
         match self {
-            Self::Local { raw_root, .. } => session.receive(raw_root, bytes),
+            Self::Local { raw_root, .. } => {
+                persist_order(&mut session, raw_root.as_path(), bytes, trace)
+            }
+            Self::LocalSharded { store, .. } => persist_order(&mut session, store, bytes, trace),
             #[cfg(all(feature = "horizondb", feature = "azure-blob"))]
-            Self::Azure { store, .. } => session.receive_with_store(store, bytes),
+            Self::Azure { store, .. } => persist_order(&mut session, store, bytes, trace),
             #[cfg(feature = "p3-edi-ha-diagnostics")]
             Self::Held { .. } => unreachable!(),
         }
+    }
+}
+
+fn persist_order(
+    session: &mut Session,
+    store: &(impl RawStore + ?Sized),
+    bytes: &[u8],
+    trace: Option<(&CapacityTrace, IngressTiming)>,
+) -> Result<(Receipt, Option<ReceiptEvidenceTiming>), Error> {
+    match trace {
+        Some((trace, timing)) => session.receive_with_capacity_trace(store, bytes, trace, timing),
+        None => session
+            .receive_with_store(store, bytes)
+            .map(|receipt| (receipt, None)),
     }
 }
 
@@ -422,6 +482,10 @@ async fn json_body(request: Request, limit: usize) -> Result<Bytes, StatusCode> 
     if !is_json(request.headers()) {
         return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
+    body_bytes(request, limit).await
+}
+
+async fn body_bytes(request: Request, limit: usize) -> Result<Bytes, StatusCode> {
     to_bytes(request.into_body(), limit).await.map_err(|error| {
         if error
             .source()
@@ -454,15 +518,42 @@ async fn receive_order(State(state): State<Arc<Gateway>>, request: Request) -> R
     {
         return status.into_response();
     }
+    let accepted = state.capacity_trace.as_ref().map(|_| IngressStart::now());
     let result = tokio::task::spawn_blocking(move || {
-        state.within_budget(|| state.backend.receive(tenant, &bytes))
+        let (receipt, evidence) = state.within_budget(|| {
+            state
+                .backend
+                .receive(tenant, &bytes, state.capacity_trace.as_ref().zip(accepted))
+        })?;
+        Ok::<_, Error>((receipt, evidence.map(|evidence| (evidence, Instant::now()))))
     })
     .await;
 
     let status = match result {
-        Ok(Ok(Receipt::Stored)) => StatusCode::CREATED,
-        Ok(Ok(Receipt::Duplicate)) => StatusCode::OK,
-        Ok(Ok(Receipt::Quarantined)) => StatusCode::CONFLICT,
+        Ok(Ok((Receipt::Stored, evidence))) => {
+            let evidence = evidence.map(|(timing, finished)| (timing, finished, Instant::now()));
+            let mut response = StatusCode::CREATED.into_response();
+            if let Some((evidence, blocking_finished, handler_resumed)) = evidence {
+                let timing = evidence
+                    .response_phases(blocking_finished, handler_resumed)
+                    .and_then(|timing| {
+                        HeaderValue::from_str(&format!(
+                            "{},{},{}",
+                            timing.receipt_evidence, timing.blocking_tail, timing.resume_handler,
+                        ))
+                        .map_err(io::Error::other)
+                    });
+                match timing {
+                    Ok(header) => {
+                        response.headers_mut().insert(RECEIPT_TIMING_HEADER, header);
+                    }
+                    Err(error) => eprintln!("R12 receipt response timing failed: {error}"),
+                }
+            }
+            return response;
+        }
+        Ok(Ok((Receipt::Duplicate, _))) => StatusCode::OK,
+        Ok(Ok((Receipt::Quarantined, _))) => StatusCode::CONFLICT,
         Ok(Err(Error::InvalidOrder(DomainError::TooLarge))) => StatusCode::PAYLOAD_TOO_LARGE,
         Ok(Err(Error::InvalidOrder(_))) => StatusCode::BAD_REQUEST,
         Ok(Err(_)) | Err(_) => {
@@ -593,15 +684,38 @@ async fn run() -> Result<(), &'static str> {
             };
             (backend, cert, key, credentials)
         }
-        [socket_dir, raw_root, cert, key, credentials] if socket_dir != azure_mode => (
-            Backend::Local {
-                socket_dir: socket_dir.clone(),
-                raw_root: raw_root.clone(),
-            },
-            cert,
-            key,
-            credentials,
-        ),
+        [mode, socket_dir, raw_root, cert, key, credentials] if mode == SHARDED_FLAG => {
+            if profile != DeploymentProfile::DevelopmentTest {
+                return Err("the R12 sharded gateway requires the development-test profile");
+            }
+            let store = ShardedRawStore::open(raw_root).map_err(|_| {
+                "invalid sharded raw root; prepare a new root with edi-r12-apply --init-local-sharded"
+            })?;
+            (
+                Backend::LocalSharded {
+                    socket_dir: socket_dir.clone(),
+                    store,
+                },
+                cert,
+                key,
+                credentials,
+            )
+        }
+        [socket_dir, raw_root, cert, key, credentials]
+            if socket_dir != azure_mode && socket_dir != SHARDED_FLAG =>
+        {
+            ShardedRawStore::require_flat_root(raw_root)
+                .map_err(|_| "cannot use raw root in flat mode")?;
+            (
+                Backend::Local {
+                    socket_dir: socket_dir.clone(),
+                    raw_root: raw_root.clone(),
+                },
+                cert,
+                key,
+                credentials,
+            )
+        }
         _ => {
             if args.first().is_some_and(|arg| arg == azure_mode) {
                 #[cfg(all(feature = "horizondb", feature = "azure-blob"))]
@@ -613,13 +727,36 @@ async fn run() -> Result<(), &'static str> {
         }
     };
     let credentials = Credentials::load(credential_path).ok_or("invalid credentials file")?;
+    if credentials.as2.is_some()
+        && (profile != DeploymentProfile::DevelopmentTest
+            || !matches!(backend, Backend::Local { .. }))
+    {
+        return Err("AS2 credentials are supported only by the development-test local gateway");
+    }
     let tls = RustlsConfig::from_pem_file(cert, key)
         .await
         .map_err(|_| "cannot load TLS certificate and key")?;
+    let capacity_trace = CapacityTrace::from_env().map_err(|_| "cannot open R12 evidence logs")?;
+    if matches!(backend, Backend::LocalSharded { .. }) && capacity_trace.is_none() {
+        return Err("the R12 sharded gateway requires R12 evidence settings");
+    }
+    #[cfg(feature = "p3-edi-ha-diagnostics")]
+    if capacity_trace.is_some()
+        && matches!(
+            backend,
+            Backend::Azure {
+                diagnostics: Some(_),
+                ..
+            }
+        )
+    {
+        return Err("R12 evidence is not supported in P3 diagnostic mode");
+    }
     serve(
         Gateway {
             backend,
             credentials,
+            capacity_trace,
             #[cfg(feature = "p3-edi-ha-diagnostics")]
             held: None,
         },
@@ -697,7 +834,9 @@ async fn run_held(args: &[PathBuf]) -> Result<(), &'static str> {
     let credentials = read_held_file(config.credentials, 4096, true)
         .and_then(|json| Credentials::parse(&json))
         .filter(|credentials| {
-            matches!(config.request, HeldRequest::Order(_)) || credentials.partners.is_some()
+            credentials.as2.is_none()
+                && (matches!(config.request, HeldRequest::Order(_))
+                    || credentials.partners.is_some())
         })
         .ok_or("invalid credentials file")?;
     let db = HorizonDb::with_held_token_credential(config.writer, config.db_ip, db, config.db_ca)
@@ -723,6 +862,7 @@ async fn run_held(args: &[PathBuf]) -> Result<(), &'static str> {
         Gateway {
             backend: Backend::Held { db, ingress },
             credentials,
+            capacity_trace: None,
             held: Some(HeldAdmission::new(config.request, budget)),
         },
         tls,
@@ -730,7 +870,7 @@ async fn run_held(args: &[PathBuf]) -> Result<(), &'static str> {
     .await
 }
 
-async fn serve(state: Gateway, tls: RustlsConfig) -> Result<(), &'static str> {
+async fn serve(mut state: Gateway, tls: RustlsConfig) -> Result<(), &'static str> {
     #[cfg(feature = "p3-edi-ha-diagnostics")]
     state.check_budget().map_err(|_| HELD_DEADLINE)?;
     let listener =
@@ -742,10 +882,20 @@ async fn serve(state: Gateway, tls: RustlsConfig) -> Result<(), &'static str> {
         .set_nonblocking(true)
         .map_err(|_| "cannot configure loopback listener")?;
     let server = from_tcp_rustls(listener, tls).map_err(|_| "cannot configure TLS listener")?;
+    let shutdown = state
+        .capacity_trace
+        .as_mut()
+        .map(ReceiptShutdown::new)
+        .transpose()?;
     let app = Router::new()
         .route("/orders", post(receive_order))
-        .route("/acks", post(receive_ack))
-        .with_state(Arc::new(state));
+        .route("/acks", post(receive_ack));
+    let app = if state.credentials.as2.is_some() {
+        app.route("/as2", post(as2::receive))
+    } else {
+        app
+    }
+    .with_state(Arc::new(state));
 
     {
         let mut stdout = io::stdout().lock();
@@ -754,10 +904,88 @@ async fn serve(state: Gateway, tls: RustlsConfig) -> Result<(), &'static str> {
             .map_err(|_| "cannot announce loopback listener")?;
     }
 
-    server
-        .serve(app.into_make_service())
-        .await
-        .map_err(|_| "TLS listener failed")
+    if let Some(shutdown) = shutdown {
+        let handle = axum_server::Handle::new();
+        shutdown
+            .serve(
+                handle.clone(),
+                server.handle(handle).serve(app.into_make_service()),
+            )
+            .await
+    } else {
+        server
+            .serve(app.into_make_service())
+            .await
+            .map_err(|_| "TLS listener failed")
+    }
+}
+
+struct ReceiptShutdown {
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+    writer: tokio::task::JoinHandle<io::Result<()>>,
+}
+
+impl ReceiptShutdown {
+    fn new(trace: &mut CapacityTrace) -> Result<Self, &'static str> {
+        #[cfg(unix)]
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            #[cfg(unix)]
+            interrupt: signal(SignalKind::interrupt()).map_err(|_| "cannot monitor SIGINT")?,
+            #[cfg(unix)]
+            terminate: signal(SignalKind::terminate()).map_err(|_| "cannot monitor SIGTERM")?,
+            writer: trace
+                .start_receipt_writer()
+                .map_err(|_| "cannot start R12 receipt writer")?,
+        })
+    }
+
+    async fn serve(
+        mut self,
+        handle: axum_server::Handle<std::net::SocketAddr>,
+        serving: impl Future<Output = io::Result<()>>,
+    ) -> Result<(), &'static str> {
+        let (server_result, writer_result) = {
+            tokio::pin!(serving);
+            let shutdown = async {
+                #[cfg(unix)]
+                tokio::select! {
+                    _ = self.interrupt.recv() => (),
+                    _ = self.terminate.recv() => (),
+                }
+                #[cfg(not(unix))]
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                biased;
+                result = &mut serving => (result, None),
+                result = &mut self.writer => {
+                    handle.graceful_shutdown(None);
+                    (serving.await, Some(result))
+                }
+                () = shutdown => {
+                    handle.graceful_shutdown(None);
+                    (serving.await, None)
+                }
+            }
+        };
+        // The server is dropped before joining so its last queue sender can close.
+        let writer_result = match writer_result {
+            Some(result) => result,
+            None => self.writer.await,
+        };
+        writer_result
+            .map_err(io::Error::other)
+            .and_then(|result| result)
+            .map_err(|error| {
+                eprintln!("R12 receipt writer failed: {error}");
+                "R12 receipt evidence is incomplete"
+            })?;
+        server_result.map_err(|_| "TLS listener failed")
+    }
 }
 
 #[tokio::main]
@@ -816,7 +1044,9 @@ mod tests {
                     tenant_a: [b'c'; TOKEN_BYTES],
                     tenant_b: [b'd'; TOKEN_BYTES],
                 }),
+                as2: None,
             },
+            capacity_trace: None,
             held: Some(HeldAdmission::new(route, budget)),
         });
         for &(path, token, body, expected) in calls {

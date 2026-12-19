@@ -1,7 +1,8 @@
 #[cfg(feature = "p3-edi-ha-diagnostics")]
 use edi_local::P3HaDiagnostics;
 use edi_local::{
-    BlobRawStore, DeploymentProfile, HorizonDb, TenancyMode, Tenant, domain::valid_key,
+    BlobRawStore, DeploymentProfile, HorizonDb, TenancyMode, Tenant, capacity_trace::CapacityTrace,
+    domain::valid_key,
 };
 use std::{env, path::Path, process::ExitCode, time::Duration};
 
@@ -52,8 +53,12 @@ async fn run() -> Result<&'static str, String> {
         .map_err(|_| "invalid P2 Blob configuration")?;
     #[cfg(feature = "p3-edi-ha-diagnostics")]
     let diagnostics = P3HaDiagnostics::from_env(writer, account)?;
+    let capacity_trace = CapacityTrace::from_env().map_err(|_| "cannot open R12 evidence logs")?;
     #[cfg(feature = "p3-edi-ha-diagnostics")]
     if diagnostics.is_some() {
+        if capacity_trace.is_some() {
+            return Err("R12 evidence is not supported in P3 diagnostic mode".into());
+        }
         mode.require_shared()?;
     }
 
@@ -62,6 +67,7 @@ async fn run() -> Result<&'static str, String> {
             db,
             store,
             &key,
+            capacity_trace.as_ref(),
             #[cfg(feature = "p3-edi-ha-diagnostics")]
             diagnostics,
         )
@@ -75,9 +81,19 @@ fn apply(
     db: HorizonDb,
     store: BlobRawStore,
     key: &str,
+    trace: Option<&CapacityTrace>,
     #[cfg(feature = "p3-edi-ha-diagnostics")] diagnostics: Option<P3HaDiagnostics>,
 ) -> Result<&'static str, edi_local::Error> {
-    let apply = || db.connect()?.claim_and_apply_with_store(&store, key, LEASE);
+    let apply = || {
+        let mut session = db.connect()?;
+        match trace {
+            Some(trace) => session
+                .claim(key, LEASE)?
+                .map(|claim| session.apply_with_capacity_trace(&store, &claim, trace))
+                .transpose(),
+            None => session.claim_and_apply_with_store(&store, key, LEASE),
+        }
+    };
     let outcome = {
         #[cfg(feature = "p3-edi-ha-diagnostics")]
         if let Some(diagnostics) = diagnostics {
@@ -156,7 +172,7 @@ async fn run_held(args: &[std::ffi::OsString]) -> Result<&'static str, String> {
         let store = BlobRawStore::with_token_credential(Tenant::A, &account, raw_reader)
             .map_err(|_| "invalid P2 Blob configuration")?;
         budget.check()?;
-        apply(db, store, &key, Some(diagnostics)).map_err(|error| match error {
+        apply(db, store, &key, None, Some(diagnostics)).map_err(|error| match error {
             edi_local::Error::HorizonDbCredential => "P3 held HorizonDB credential rejected".into(),
             _ => error.to_string(),
         })

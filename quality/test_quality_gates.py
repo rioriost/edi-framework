@@ -30,6 +30,7 @@ from quality.check_quality_gates import (  # noqa: E402
     validate_evidence_manifest_dict,
     verified_invariants,
 )
+from quality.r12_wal_delta import summarize as summarize_wal  # noqa: E402
 from quality.run_quality_gates import duplication_report  # noqa: E402
 from quality.shared_helpers import (  # noqa: E402
     atomic_write_json,
@@ -40,6 +41,7 @@ from quality.shared_helpers import (  # noqa: E402
     sha256_hex,
     utc_now,
 )
+from quality.sort_r12_logs import sort_logs  # noqa: E402
 
 
 class SharedHelpersTests(unittest.TestCase):
@@ -78,6 +80,138 @@ class SharedHelpersTests(unittest.TestCase):
             self.assertEqual(len(digest), 64)
             reloaded = loads_strict_json(target.read_text(encoding="utf-8"))
             self.assertEqual(reloaded, {"count": 3, "status": "verified"})
+
+
+class R12LogSortTests(unittest.TestCase):
+    def test_merges_by_decoded_ascii_tuple_without_rewriting_or_deduplicating(self) -> None:
+        first = b'{\t"message":{"message_key":"B","tenant_id":"a"}}\r\n'
+        same_key = b'{"message":{"tenant_id":"a","message_key":"\\u0042"}}\n'
+        second = b'{"message":{"tenant_id":"a","message_key":"_A"}}'.ljust(4095) + b"\n"
+        third = b'{"message":{"tenant_id":"a-1","message_key":"A"}}\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            left, right, output = (root / name for name in ("left", "right", "output"))
+            left.write_bytes(third + first)
+            right.write_bytes(second + same_key)
+            sort_logs(output, [left, right])
+            self.assertEqual(output.read_bytes(), first + same_key + second + third)
+            self.assertEqual(left.read_bytes(), third + first)
+            self.assertEqual(right.read_bytes(), second + same_key)
+            with self.assertRaises(FileExistsError):
+                sort_logs(output, [left])
+            self.assertEqual(output.read_bytes(), first + same_key + second + third)
+
+    def test_rejects_malformed_rows_without_publishing_partial_output(self) -> None:
+        valid = b'{"message":{"tenant_id":"a","message_key":"ok"}}'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            source, output = root / "source", root / "output"
+            for invalid in (b"{\n", valid, valid + b" " * 4096 + b"\n", valid.replace(b"ok", b"a b") + b"\n"):
+                with self.subTest(invalid=invalid[:80]):
+                    source.write_bytes(valid + b"\n" + invalid)
+                    with self.assertRaisesRegex(ValueError, "source:2:"):
+                        sort_logs(output, [source])
+                    self.assertFalse(output.exists())
+                    self.assertEqual(list(root.iterdir()), [source])
+
+
+class R12WalDeltaTests(unittest.TestCase):
+    start = 1_000_000
+    end = 2_000_000
+    last_commit = 2_100_000
+    baseline: dict[str, object] = {
+        "run_id": "test-run",
+        "writer_id": "writer-a",
+        "wal_timeline": "00000001",
+        "sampled_unix_us": start - 100,
+        "postmaster_started_unix_us": 10,
+        "stats_reset_unix_us": None,
+        "in_recovery": False,
+        "wal_lsn": "0/FFFFFFF0",
+        "wal_bytes": 1000,
+        "wal_records": 10,
+        "wal_fpi": 4,
+    }
+
+    def setUp(self) -> None:
+        root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.samples = root / "wal.ndjson"
+        self.queue = root / "queue.json"
+        self.write_queue(self.end, self.last_commit)
+        self.during = dict(self.baseline, sampled_unix_us=self.start)
+        self.final = dict(
+            self.baseline, sampled_unix_us=self.last_commit, wal_lsn="1/20", wal_bytes=2000, wal_records=13
+        )
+
+    def write_queue(self, end: int, last_commit: int) -> None:
+        report = {
+            "run_id": "test-run",
+            "last_commit_unix_us": last_commit,
+            "samples": [
+                {"sampled_unix_us": self.start, "uncommitted": 0, "oldest_age_us": None},
+                {"sampled_unix_us": end, "uncommitted": 1, "oldest_age_us": 100},
+            ],
+        }
+        self.queue.write_bytes(canonical_json_bytes(report))
+
+    def summarize(self, *rows: dict[str, object]) -> dict[str, str | int | None]:
+        self.samples.write_bytes(b"".join(canonical_json_bytes(row) + b"\n" for row in rows))
+        return summarize_wal(self.samples, self.queue)
+
+    def test_computes_deltas_across_lsn_carry_and_allows_unchanged_counters(self) -> None:
+        report = self.summarize(self.baseline, self.during, self.final)
+        self.assertEqual(report["in_window_sample_count"], 1)
+        self.assertEqual(report["wal_lsn_advance_bytes"], 48)
+        self.assertEqual(report["wal_bytes_delta"], 1000)
+        self.assertEqual(report["wal_records_delta"], 3)
+        self.assertEqual(report["wal_fpi_delta"], 0)
+        self.assertEqual(
+            (report["first_sampled_unix_us"], report["last_sampled_unix_us"]),
+            (self.start - 100, self.last_commit),
+        )
+
+    def test_rejects_discontinuities_even_when_first_and_last_samples_agree(self) -> None:
+        for change, reason in [
+            ({"run_id": "different-run"}, "run_id differs from the queue report"),
+            ({"writer_id": "writer-b"}, "writer_id changed"),
+            ({"wal_timeline": "00000002"}, "wal_timeline changed"),
+            ({"postmaster_started_unix_us": 105}, "postmaster_started_unix_us changed"),
+            ({"stats_reset_unix_us": 105}, "stats_reset_unix_us changed"),
+            (
+                {"in_recovery": True, "wal_timeline": None, "wal_lsn": None},
+                "expected a sample from a writer, not a standby",
+            ),
+            ({"wal_bytes": 999}, "wal_bytes decreased"),
+            ({"wal_lsn": "0/FFFFFFEF"}, "wal_lsn decreased"),
+            ({"sampled_unix_us": self.start - 100}, "sample time did not advance"),
+        ]:
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, rf"wal\.ndjson:2: {reason}"):
+                self.summarize(self.baseline, self.during | change, self.final)
+
+    def test_requires_samples_before_during_and_after_the_reconciled_run(self) -> None:
+        at_end = dict(self.during, sampled_unix_us=self.end)
+        for rows, reason in [
+            ((self.during, self.final), "before the offer window"),
+            ((self.baseline, at_end, self.final), "within the offer window"),
+            ((self.baseline, self.during, at_end), "at or after both offer-window end and last commit"),
+        ]:
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                self.summarize(*rows)
+
+        self.write_queue(self.end, self.start + 1)
+        with self.assertRaisesRegex(ValueError, "at or after both offer-window end and last commit"):
+            self.summarize(self.baseline, self.during, dict(self.final, sampled_unix_us=self.end - 1))
+
+    def test_rejects_nonconsecutive_queue_timestamps(self) -> None:
+        self.write_queue(self.end + 1, self.last_commit)
+        with self.assertRaisesRegex(ValueError, r"queue\.json: queue sample times must be consecutive seconds"):
+            self.summarize(self.baseline, self.during, self.final)
+
+    def test_rejects_incomplete_sample_line(self) -> None:
+        row = canonical_json_bytes(self.baseline)
+        self.samples.write_bytes(row + b"\n" + row)
+        with self.assertRaisesRegex(ValueError, "expected a complete line"):
+            summarize_wal(self.samples, self.queue)
 
 
 class AntiPatternRulesTests(unittest.TestCase):
@@ -193,6 +327,30 @@ jobs:
         self.assertEqual(validate_evidence_manifest_dict(manifest, REPO_ROOT), [])
         manifest["invariants_verified"] = ["INV-08"]
         self.assertTrue(validate_evidence_manifest_dict(manifest, REPO_ROOT))
+
+    def test_manifest_rejects_missing_repeated_or_relabeled_artifacts(self) -> None:
+        manifest = build_evidence_manifest(REPO_ROOT, mode="pr", gate_results=[])
+        artifacts = manifest["artifacts"]
+        source = next(item for item in artifacts if item["path"] == "src/bin/edi-collect-capacity.rs")
+        cases = (
+            ([item for item in artifacts if item != source], "missing required artifacts"),
+            ([*artifacts, source], "duplicate artifact"),
+            ([item | {"role": "formal_spec"} if item == source else item for item in artifacts], "must have role"),
+            ([*artifacts, source | {"path": "README.md"}], "unexpected artifact"),
+        )
+        for changed, error in cases:
+            with self.subTest(error=error):
+                errors = validate_evidence_manifest_dict(manifest | {"artifacts": changed}, REPO_ROOT)
+                self.assertTrue(any(error in message for message in errors), errors)
+
+    def test_manifest_rejects_revision_and_dirty_status_mismatches(self) -> None:
+        manifest = build_evidence_manifest(REPO_ROOT, mode="pr", gate_results=[])
+        for field, changed in (("git_commit", "0" * 40), ("git_tree_dirty", not manifest["git_tree_dirty"])):
+            with self.subTest(field=field):
+                self.assertIn(
+                    f"{field} does not match the verification checkout",
+                    validate_evidence_manifest_dict(manifest | {field: changed}, REPO_ROOT),
+                )
 
     def test_invariant_evidence_requires_every_check_and_clean_provenance(self) -> None:
         results: list[GateResult] = [

@@ -348,6 +348,12 @@ def check_rule4_stale_names_and_paths(root: pathlib.Path) -> list[str]:
     return errors
 
 
+def evidence_checkout(root: pathlib.Path) -> tuple[str, bool]:
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    dirty = bool(subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=normal"], cwd=root))
+    return revision, dirty
+
+
 def validate_evidence_manifest_dict(manifest: dict[str, Any], root: pathlib.Path) -> list[str]:
     errors: list[str] = []
     required_keys = {
@@ -374,10 +380,15 @@ def validate_evidence_manifest_dict(manifest: dict[str, Any], root: pathlib.Path
         errors.append(f"invalid schema_version: {manifest['schema_version']!r}")
     if manifest["repository"] != "rioriost/edi-framework":
         errors.append(f"invalid repository: {manifest['repository']!r}")
-    if not isinstance(manifest["git_commit"], str) or not SHA40_RE.match(manifest["git_commit"]):
+    checkout_commit, checkout_dirty = evidence_checkout(root)
+    if not isinstance(manifest["git_commit"], str) or not SHA40_RE.fullmatch(manifest["git_commit"]):
         errors.append(f"invalid 40-hex git_commit: {manifest['git_commit']!r}")
+    elif manifest["git_commit"] != checkout_commit:
+        errors.append("git_commit does not match the verification checkout")
     if not isinstance(manifest["git_tree_dirty"], bool):
         errors.append("git_tree_dirty must be a boolean")
+    elif manifest["git_tree_dirty"] != checkout_dirty:
+        errors.append("git_tree_dirty does not match the verification checkout")
     if not isinstance(manifest["generated_at"], str) or not UTC_ISO_RE.match(
         manifest["generated_at"]
     ):
@@ -414,17 +425,34 @@ def validate_evidence_manifest_dict(manifest: dict[str, Any], root: pathlib.Path
     if not isinstance(artifacts, list) or not artifacts:
         errors.append("artifacts must be a non-empty list")
     else:
+        tracked = dict(TRACKED_EVIDENCE_ARTIFACTS)
+        seen = set()
         for item in artifacts:
-            path_str = item.get("path", "")
-            sha_str = item.get("sha256", "")
-            length = item.get("byte_length", 0)
-            role = item.get("role", "")
+            if not isinstance(item, dict) or set(item) != {"path", "sha256", "byte_length", "role"}:
+                errors.append("manifest artifact has invalid fields")
+                continue
+            path_str = item["path"]
+            if not isinstance(path_str, str) or path_str not in tracked:
+                errors.append(f"manifest has unexpected artifact: {path_str!r}")
+                continue
+            if path_str in seen:
+                errors.append(f"manifest has duplicate artifact: {path_str}")
+                continue
+            seen.add(path_str)
+            if item["role"] != tracked[path_str]:
+                errors.append(f"manifest artifact {path_str} must have role {tracked[path_str]}")
+            sha_str = item["sha256"]
+            length = item["byte_length"]
+            if not isinstance(sha_str, str) or not SHA64_RE.fullmatch(sha_str):
+                errors.append(f"manifest artifact {path_str} has invalid sha256: {sha_str!r}")
+                continue
+            if type(length) is not int or length < 1:
+                errors.append(f"manifest artifact {path_str} has invalid byte_length: {length!r}")
+                continue
             full_path = root / path_str
             if not full_path.is_file():
                 errors.append(f"manifest artifact path does not exist: {path_str}")
                 continue
-            if not SHA64_RE.match(str(sha_str)):
-                errors.append(f"manifest artifact {path_str} has invalid sha256: {sha_str!r}")
             actual_bytes = full_path.read_bytes()
             actual_sha = sha256_hex(actual_bytes)
             if sha_str != actual_sha:
@@ -435,14 +463,8 @@ def validate_evidence_manifest_dict(manifest: dict[str, Any], root: pathlib.Path
                 errors.append(
                     f"manifest artifact {path_str} byte_length mismatch: expected {len(actual_bytes)}, got {length}"
                 )
-            if role not in {
-                "formal_spec",
-                "product_source",
-                "property_test",
-                "quality_policy",
-                "sql_migration",
-            }:
-                errors.append(f"manifest artifact {path_str} has invalid role: {role!r}")
+        if missing_artifacts := set(tracked) - seen:
+            errors.append(f"manifest is missing required artifacts: {', '.join(sorted(missing_artifacts))}")
     return errors
 
 
@@ -646,21 +668,45 @@ def check_invariants_traceability(root: pathlib.Path) -> list[str]:
 # ---------------------------------------------------------------------------
 
 TRACKED_EVIDENCE_ARTIFACTS: list[tuple[str, str]] = [
+    ("Cargo.toml", "product_source"),
+    ("Cargo.lock", "product_source"),
+    ("fuzz/Cargo.lock", "quality_policy"),
     ("spec/lean/LocalOrder.lean", "formal_spec"),
     ("spec/lean/LocalLedger.lean", "formal_spec"),
     ("spec/tla/LocalEdi.tla", "formal_spec"),
     ("spec/tla/LocalEdiProgress.tla", "formal_spec"),
     ("src/domain.rs", "product_source"),
+    ("src/as2_mdn.rs", "product_source"),
+    ("src/capacity_trace.rs", "product_source"),
+    ("src/bin/edi-collect-capacity.rs", "product_source"),
+    ("src/bin/edi-check-capacity.rs", "product_source"),
+    ("src/bin/edi-r12-apply.rs", "product_source"),
+    ("src/bin/edi-r12-load.rs", "product_source"),
+    ("quality/sort_r12_logs.py", "product_source"),
+    ("quality/r12_wal_sample.sql", "product_source"),
+    ("quality/r12_wal_delta.py", "product_source"),
+    ("src/bin/edi-local-gateway.rs", "product_source"),
+    ("src/bin/edi-p2-apply.rs", "product_source"),
+    ("src/bin/edi_local_gateway/as2.rs", "product_source"),
+    ("src/pipeline.rs", "product_source"),
+    ("src/raw.rs", "product_source"),
     ("src/p4_protocol.rs", "product_source"),
     ("src/p5_graph_ai.rs", "product_source"),
     ("src/p6_readiness.rs", "product_source"),
     ("tests/p4_p5_acceptance.rs", "property_test"),
+    ("tests/local_edi/as2_mdn.rs", "property_test"),
+    ("tests/local_edi/capacity.rs", "property_test"),
+    ("tests/local_edi/https.rs", "property_test"),
     ("tests/property_invariants.rs", "property_test"),
     ("tests/property/mod.rs", "property_test"),
+    ("scripts/test-edi-local.sh", "property_test"),
+    ("quality/check_quality_gates.py", "quality_policy"),
+    ("quality/run_quality_gates.py", "quality_policy"),
     ("quality/clone-disposition.json", "quality_policy"),
     ("quality/invariants-traceability.json", "quality_policy"),
     ("quality/evidence-manifest.schema.json", "quality_policy"),
     ("db/migrations/_0001_edi_schema.sql", "sql_migration"),
+    ("db/migrations/0002_r12_ready_inbox.sql", "sql_migration"),
 ]
 
 
@@ -693,8 +739,7 @@ def verified_invariants(root: pathlib.Path, results: list[GateResult], dirty: bo
 def build_evidence_manifest(
     root: pathlib.Path, mode: str, gate_results: list[GateResult],
 ) -> dict[str, Any]:
-    git_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-    git_tree_dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=root))
+    git_commit, git_tree_dirty = evidence_checkout(root)
 
     tool_versions = {
         "python": sys.version.split()[0],
@@ -714,6 +759,7 @@ def build_evidence_manifest(
             "cargo-mutants": _cmd_stdout(["cargo", "mutants", "--version"], root),
             "pyright": _cmd_stdout(["pyright", "--version"], root),
             "postgres": _cmd_stdout([postgres, "--version"], root),
+            "openssl": _cmd_stdout(["openssl", "version"], root),
             "java": _cmd_stdout(["java", "-version"], root),
         })
 

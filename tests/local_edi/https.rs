@@ -49,9 +49,64 @@ impl LoopbackHttps {
         Self::start_command(Self::local_gateway_command(socket, raw, tls), "")
     }
 
-    #[cfg(feature = "partner-https")]
+    pub(super) fn start_traced_gateway(
+        lab: &Lab,
+        tls: &TlsFixture,
+        run_id: &str,
+        cell: &str,
+        directory: &Path,
+    ) -> Self {
+        let mut command = Self::local_gateway_command(&lab.socket, lab.raw.path(), tls);
+        command
+            .env("EDI_R12_RUN_ID", run_id)
+            .env("EDI_R12_CELL_ID", cell)
+            .env("EDI_R12_EVIDENCE_DIR", directory);
+        Self::start_command(command, "")
+    }
+
+    pub(super) fn gateway_for_layout(
+        socket: &Path,
+        raw: &Path,
+        tls: &TlsFixture,
+        sharded: bool,
+    ) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_edi-local-gateway"));
+        if sharded {
+            command.arg("--r12-local-sharded");
+        }
+        command
+            .env_remove("EDI_DEPLOYMENT_PROFILE")
+            .env_remove("EDI_R12_RUN_ID")
+            .env_remove("EDI_R12_CELL_ID")
+            .env_remove("EDI_R12_EVIDENCE_DIR")
+            .arg(socket)
+            .arg(raw);
+        Self::gateway_command(command, tls)
+    }
+
     pub(super) fn orders_url(&self) -> String {
         format!("{}/orders", self.endpoint)
+    }
+
+    pub(super) fn stop_traced(&mut self) {
+        assert!(self.child.try_wait().unwrap().is_none());
+        let signalled = Command::new("kill")
+            .args(["-TERM", &self.child.id().to_string()])
+            .status()
+            .expect("signal traced gateway");
+        assert!(signalled.success());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.child.try_wait().expect("reap traced gateway") {
+                assert!(status.success(), "traced gateway exited with {status}");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "gateway did not drain"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[cfg(feature = "partner-https")]
@@ -83,12 +138,7 @@ impl LoopbackHttps {
     }
 
     fn local_gateway_command(socket: &Path, raw: &Path, tls: &TlsFixture) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_edi-local-gateway"));
-        command
-            .env_remove("EDI_DEPLOYMENT_PROFILE")
-            .arg(socket)
-            .arg(raw);
-        Self::gateway_command(command, tls)
+        Self::gateway_for_layout(socket, raw, tls, false)
     }
 
     fn gateway_command(mut command: Command, tls: &TlsFixture) -> Command {
@@ -99,7 +149,7 @@ impl LoopbackHttps {
         command
     }
 
-    fn start_command(command: Command, suffix: &str) -> Self {
+    pub(super) fn start_command(command: Command, suffix: &str) -> Self {
         let (mut server, url) = Self::launch_command(command);
         let port = url
             .trim()
@@ -395,6 +445,19 @@ pub(super) struct TlsFixture {
 }
 
 impl TlsFixture {
+    #[cfg(feature = "partner-https")]
+    pub(super) fn order_a_credentials(&self) -> (&Path, String) {
+        let header = fs::read_to_string(self.dir.path().join("a.header")).unwrap();
+        (
+            &self.certificate,
+            header
+                .strip_prefix("Authorization: Bearer ")
+                .unwrap()
+                .trim()
+                .to_owned(),
+        )
+    }
+
     pub(super) fn new(partners: bool) -> Self {
         let tls = Self::with_new_certificate(tempfile::tempdir().unwrap());
         let token = || {
@@ -452,6 +515,8 @@ impl TlsFixture {
                 "-subj",
                 "/CN=edi-local",
                 "-addext",
+                "basicConstraints=critical,CA:FALSE",
+                "-addext",
                 "subjectAltName=IP:127.0.0.1",
                 "-addext",
                 "extendedKeyUsage=serverAuth",
@@ -484,6 +549,12 @@ impl TlsFixture {
         body: &[u8],
         trust: bool,
     ) -> Output {
+        let mut command = self.curl(url, header, &[content_type], trust);
+        command.args(["--output", "/dev/null", "--write-out", "%{http_code}"]);
+        send_curl(command, body)
+    }
+
+    fn curl(&self, url: &str, header: Option<&str>, headers: &[&str], trust: bool) -> Command {
         let mut command = Command::new("curl");
         command.args([
             "--disable",
@@ -495,15 +566,12 @@ impl TlsFixture {
             "--show-error",
             "--max-time",
             "10",
-            "--output",
-            "/dev/null",
-            "--write-out",
-            "%{http_code}",
-            "--header",
-            content_type,
             "--data-binary",
             "@-",
         ]);
+        for header in headers {
+            command.args(["--header", header]);
+        }
         if trust {
             command.arg("--cacert").arg(&self.certificate);
         }
@@ -512,19 +580,8 @@ impl TlsFixture {
                 .arg("--header")
                 .arg(format!("@{}", self.dir.path().join(header).display()));
         }
-        let mut child = command
-            .arg(url)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("start curl");
-        let written = child.stdin.take().unwrap().write_all(body);
-        let output = child.wait_with_output().unwrap();
-        if output.status.success() {
-            written.expect("supply request body to curl");
-        }
-        output
+        command.arg(url);
+        command
     }
 
     pub(super) fn assert_status(
@@ -571,6 +628,21 @@ impl TlsFixture {
     }
 }
 
+fn send_curl(mut command: Command, body: &[u8]) -> Output {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start curl");
+    let written = child.stdin.take().unwrap().write_all(body);
+    let output = child.wait_with_output().unwrap();
+    if output.status.success() {
+        written.expect("supply request body to curl");
+    }
+    output
+}
+
 fn private_file(path: &Path, text: &str) {
     fs::OpenOptions::new()
         .create_new(true)
@@ -580,6 +652,208 @@ fn private_file(path: &Path, text: &str) {
         .unwrap()
         .write_all(text.as_bytes())
         .unwrap();
+}
+
+#[test]
+#[ignore = "requires curl, OpenSSL CMS and the disposable PostgreSQL 17 lab"]
+fn verified_https_as2_signs_only_committed_receipts_for_the_configured_partner() {
+    use super::as2_mdn::{signing_fixture, verify_smime};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use edi_local::{
+        RawStore,
+        domain::{MAX_ENVELOPE_BYTES, parse_order},
+        p4_protocol::{compute_mic_sha256, format_edifact_orders, format_x12_850},
+    };
+    use sha2::{Digest as _, Sha256};
+
+    let lab = Lab::new();
+    let tls = TlsFixture::new(true);
+    let stock = LoopbackHttps::start_gateway(&lab, &tls);
+    tls.assert_status(
+        &format!("{}/as2", stock.endpoint),
+        Some("a.header"),
+        JSON,
+        b"",
+        "404",
+    );
+    drop(stock);
+
+    let directory = tempfile::tempdir_in(&lab.socket).unwrap();
+    let (openssl, certificate, key) = signing_fixture(directory.path());
+    let credential_path = tls.dir.path().join("credentials.json");
+    let mut credentials: serde_json::Value =
+        serde_json::from_slice(&fs::read(&credential_path).unwrap()).unwrap();
+    let token = "e".repeat(64);
+    tls.bearer_file("as2.header", &token);
+    credentials["as2"] = json!({
+        "tenant": "b",
+        "token": token,
+        "as2_from": "EDI-SENDER",
+        "as2_to": "EDI-RECEIVER",
+        "openssl": openssl,
+        "certificate": certificate,
+        "private_key": key,
+    });
+    fs::write(&credential_path, credentials.to_string()).unwrap();
+    let gateway = LoopbackHttps::start_gateway(&lab, &tls);
+    let url = format!("{}/as2", gateway.endpoint);
+    let call = |token: &str, headers: &[&str], payload: &[u8], status: &str| {
+        let mut command = tls.curl(&url, Some(token), headers, true);
+        command.args(["--http1.1", "--include"]);
+        let response = send_curl(command, payload);
+        assert!(
+            response.status.success(),
+            "{}",
+            String::from_utf8_lossy(&response.stderr)
+        );
+        let wire = String::from_utf8(response.stdout).unwrap();
+        let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+        assert_eq!(head.split_whitespace().nth(1), Some(status), "{head}");
+        if status != "200" {
+            assert!(body.is_empty() && !head.contains("multipart/signed"));
+        }
+        (head.to_owned(), body.to_owned())
+    };
+    let headers = [
+        "Content-Type: application/edifact",
+        "AS2-From: EDI-SENDER",
+        "AS2-To: EDI-RECEIVER",
+        "AS2-Version: 1.0",
+        "Message-ID: <edge-edifact@partner.test>",
+        "Disposition-Notification-To: receipts@partner.test",
+        "Disposition-Notification-Options: signed-receipt-protocol=required, pkcs7-signature; signed-receipt-micalg=required, sha-256",
+        "X-Tenant: edi_tenant_a",
+    ];
+    let edifact = parse_order(&envelope("as2-edge-edifact", "edifact-purchase", 2)).unwrap();
+    let edifact_payload =
+        format_edifact_orders("EDI-SENDER", "EDI-RECEIVER", "TX1", &edifact, None).unwrap();
+    let mut db = lab.db("edi_bootstrap");
+    let auth = "as2.header";
+    for credential in ["b.header", "partner-b.header"] {
+        call(credential, &headers, &edifact_payload, "401");
+    }
+    for route in ["orders", "acks"] {
+        tls.assert_status(
+            &format!("{}/{route}", gateway.endpoint),
+            Some(auth),
+            JSON,
+            b"",
+            "401",
+        );
+    }
+    let mut invalid = headers;
+    invalid[2] = "AS2-To: OTHER-RECEIVER";
+    call(auth, &invalid, &edifact_payload, "403");
+    invalid = headers;
+    invalid[0] = "Content-Type: application/edi-x12";
+    call(auth, &invalid, &edifact_payload, "400");
+    invalid[0] = "Content-Type: application/pkcs7-mime";
+    call(auth, &invalid, &edifact_payload, "415");
+    invalid = headers;
+    invalid[6] = "Disposition-Notification-Options: signed-receipt-protocol=required, pkcs7-signature; signed-receipt-micalg=required, sha1";
+    call(auth, &invalid, &edifact_payload, "400");
+    let mut unsupported = headers.to_vec();
+    unsupported.push("Receipt-Delivery-Option: https://example.invalid/receipt");
+    call(auth, &unsupported, &edifact_payload, "400");
+    *unsupported.last_mut().unwrap() = "Message-ID: <ambiguous@partner.test>";
+    call(auth, &unsupported, &edifact_payload, "400");
+    *unsupported.last_mut().unwrap() = "Content-Encoding: gzip";
+    call(auth, &unsupported, &edifact_payload, "415");
+    call(auth, &headers, &vec![b'X'; MAX_ENVELOPE_BYTES + 1], "413");
+    assert_eq!(count(&mut db, "inbox", &edifact.message_key), 0);
+
+    let verify = |(head, body): (String, String), original_id: &str, payload: &[u8]| {
+        let response = |name| {
+            head.lines().find_map(|line| {
+                line.split_once(':')
+                    .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.trim())
+            })
+        };
+        assert_eq!(response("as2-from"), Some("EDI-RECEIVER"));
+        assert_eq!(response("as2-to"), Some("EDI-SENDER"));
+        let id = response("message-id").unwrap();
+        assert_ne!(id, original_id);
+        let mime = directory.path().join("https.mdn");
+        fs::write(
+            &mime,
+            format!(
+                "Content-Type: {}\r\n\r\n{body}",
+                response("content-type").unwrap()
+            ),
+        )
+        .unwrap();
+        let output = verify_smime(&openssl, &certificate, &mime);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report = String::from_utf8(output.stdout).unwrap();
+        let mic = STANDARD.encode(Sha256::digest(payload));
+        assert!(
+            report
+                .lines()
+                .any(|line| line == format!("Original-Message-ID: {original_id}"))
+        );
+        assert!(
+            report
+                .lines()
+                .any(|line| line == format!("Received-content-MIC: {mic}, sha-256"))
+        );
+        id.to_owned()
+    };
+    let stored = call(auth, &headers, &edifact_payload, "200");
+    let received = db
+        .query_one(
+            "SELECT tenant_id, raw_hash FROM edi.inbox WHERE message_key=$1",
+            &[&edifact.message_key],
+        )
+        .unwrap();
+    let hash: &str = received.get(1);
+    assert_eq!(received.get::<_, &str>(0), Tenant::B.role());
+    assert_eq!(hash, compute_mic_sha256(&edifact_payload));
+    assert_eq!(
+        lab.raw.path().load(Tenant::B, hash).unwrap(),
+        edifact_payload
+    );
+    let first_id = verify(stored, "<edge-edifact@partner.test>", &edifact_payload);
+    let duplicate = call(auth, &headers, &edifact_payload, "200");
+    assert_ne!(
+        first_id,
+        verify(duplicate, "<edge-edifact@partner.test>", &edifact_payload)
+    );
+    let mut conflict = edifact_payload.clone();
+    conflict.push(b' ');
+    call(auth, &headers, &conflict, "409");
+    assert_eq!(count(&mut db, "dedup_conflict", &edifact.message_key), 1);
+    let mut session = lab.runtime(Tenant::B);
+    let claim = session.claim(&edifact.message_key, LEASE).unwrap().unwrap();
+    assert!(session.apply(lab.raw.path(), &claim).unwrap());
+
+    let x12 = parse_order(&envelope("edge-x12", "x12-purchase", 2)).unwrap();
+    let x12_payload = format_x12_850(
+        "EDI-SENDER",
+        "EDI-RECEIVER",
+        "000000001",
+        &x12,
+        Some(MAX_ENVELOPE_BYTES),
+    )
+    .unwrap();
+    let mut x12_headers = headers;
+    x12_headers[0] = "Content-Type: application/edi-x12";
+    x12_headers[4] = "Message-ID: <edge-x12@partner.test>";
+    let unavailable = directory.path().join("unavailable.pem");
+    fs::rename(&key, &unavailable).unwrap();
+    call(auth, &x12_headers, &x12_payload, "500");
+    assert_eq!(count(&mut db, "inbox", &x12.message_key), 1);
+    fs::rename(unavailable, key).unwrap();
+    verify(
+        call(auth, &x12_headers, &x12_payload, "200"),
+        "<edge-x12@partner.test>",
+        &x12_payload,
+    );
+    assert_eq!(count(&mut db, "inbox", &x12.message_key), 1);
 }
 
 #[cfg(all(feature = "horizondb", feature = "azure-blob"))]

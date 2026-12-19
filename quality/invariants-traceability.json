@@ -6,8 +6,8 @@
       "id": "INV-01",
       "title": "Tenant authorization",
       "formal_specs": ["spec/tla/LocalEdi.tla"],
-      "rust_implementations": ["src/tenancy.rs", "src/pipeline.rs", "src/p5_graph_ai.rs"],
-      "test_cases": ["tests/local_edi.rs::two_tenants_share_keys_without_sharing_effects_or_acknowledgments"],
+      "rust_implementations": ["src/tenancy.rs", "src/pipeline.rs", "src/p5_graph_ai.rs", "src/bin/edi_local_gateway/as2.rs"],
+      "test_cases": ["tests/local_edi.rs::two_tenants_share_keys_without_sharing_effects_or_acknowledgments", "tests/local_edi/https.rs::verified_https_as2_signs_only_committed_receipts_for_the_configured_partner"],
       "sql_and_verifiers": ["db/migrations/_0001_edi_schema.sql"],
       "evidence_gates": ["postgres_trace", "postgres_tenancy", "tlc_safety"]
     },

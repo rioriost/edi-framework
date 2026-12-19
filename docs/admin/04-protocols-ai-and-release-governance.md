@@ -11,8 +11,13 @@
 ### 1. AS2 受領境界、UN/EDIFACT D.96A `ORDERS`、ANSI ASC X12 `850`
 - **生バイト列に対する MIC（Message Integrity Check）照合**:
   - `verify_as2_and_parse_*` は認証済みアダプターから渡された情報と `PartnerAgreement` を照合し、正規化前の**ペイロード原本**の SHA-256 MIC を定数時間比較します。成功時は検証済み封筒のみ返します。
-  - パートナーヘッダに含まれる未認証のテナントヒント（`unauthenticated_tenant_hint`）は信頼せず、必ずサーバー側の認証済み契約（`PartnerAgreement`）からテナントを決定します。
-  - `Session::receive_verified_as2` は現行の `order-v1` の範囲で、原本の永続化と DB 受領コミット後にのみ未署名の肯定 MDN 情報を返します。同一原本の再受信は再受領扱い、同一キーの異なる原本は隔離します。MIME/CMS での認証・署名・ワイヤー MDN の生成は外部アダプターの責務で、ここには実装されていません。
+  - 未認証のテナントヒント（`unauthenticated_tenant_hint`）は信頼せず、認証に使用したサーバー側の契約からテナントを決定します。
+  - `Session::receive_verified_as2` は `order-v1` の原本の永続化と DB 受領コミット後にのみ未署名の肯定 MDN 情報を返します。`as2_mdn::LocalMdnSigner::receive_unsigned_order` は、この経路でコミット済みとなった受付に CMS 署名付き同期 MDN を生成します。同一原本の再受信は受領を再発行でき、異なる原本の同一キーは隔離されるため肯定 MDN を返しません。署名エラーでも受領コミットは残り、同一原本の再試行で署名をやり直せます。
+  - **参照プロファイル**: 認証済み HTTPS アダプターから渡す、未署名・未暗号化・未圧縮の生ペイロードと SHA-256 同期 MDN の契約に限定します。`Received-content-MIC` は [RFC 4130 §7.3.1](https://www.rfc-editor.org/rfc/rfc4130.html#section-7.3.1) に従い MIME ヘッダーを含めず、ペイロード原本をハッシュします。AS2 ID は英数字・`.`・`_`・`-` のみ、Message-ID は山括弧で囲んだ `local@domain` 形式です。
+- **ローカル HTTPS の `POST /as2`**:
+  - `edi-local-gateway` の `development-test` のみで、所有者限定の認証 JSON に `as2` オブジェクトを追加すると有効になります。契約は 1 件で、`tenant` は `"a"` または `"b"`、`token` は既存の注文・ACK 用とは異なる 64 桁の小文字 16 進 Bearer トークン、`as2_from` と `as2_to` は契約上の ID です。`openssl`（OpenSSL 3 以降）、`certificate`（署名用 PEM）、`private_key`（所有者限定の PEM）は信頼済みの絶対パスを指定します。鍵・トークンは Git や CI に登録しません。
+  - `AS2-From`、`AS2-To`、`AS2-Version: 1.0`、`Message-ID`、`Disposition-Notification-To`、`Disposition-Notification-Options` が必要です。AS2 ID は引用符付きでも送信できます。通知オプションは `signed-receipt-protocol=required, pkcs7-signature; signed-receipt-micalg=required, sha-256` を指定するか、対応する方式を含む候補のリストを指定します。本文は `application/edifact` または `application/edi-x12` の原本（最大 20 KiB）です。`Content-Transfer-Encoding: binary` は本文を変換せず受け付けますが、`Receipt-Delivery-Option` や HTTP の `Content-Encoding` は受け付けません。未署名の入力に MIC ヘッダーは要求せず、応答の MIC を原本から計算します。
+  - `200` の署名付き MDN は輸送上の受領であり、業務受注の確定ではありません。競合時は `409`、保存・署名失敗時は `500` で、肯定 MDN を返しません。本番 mTLS、署名・暗号化・圧縮した受信、非同期／否定 MDN、Key Vault 鍵操作、実取引先との相互運用検証は対象外です。
 - **UN/EDIFACT D.96A `ORDERS` および ANSI ASC X12 `850`（Purchase Order）の双方向サポート**:
   - **UN/EDIFACT D.96A `ORDERS`**（`parse_edifact_orders` / `format_edifact_orders`）: `UNB`, `UNH`, `BGM`, `CUX`, `QTY`, `PRI`, `UNT`, `UNZ` の各セグメントとトレーラ件数を厳密に検査します。
   - **ANSI ASC X12 `850`（004010/005010）**: 単一明細・単一トランザクションの限定プロファイルです。固定 106 バイトの ISA と ISA/GS/ST のバージョン・対応するトレーラを検査します。`format_x12_850_with_envelope` では ISA の交換 ID・管理番号と GS のアプリケーション ID・管理番号を別々に指定できます。
@@ -31,7 +36,7 @@ EDI 運用において「HTTP 202 や AS2 MDN が返ったこと」と「相手�
 `CellControlPlane` は送信元の DB 書込・外部送信の双方のフェンスと差分のダイジェストを確認してから、ルーティング世代を更新します。`FairTenantScheduler` はテナント別の時間窓クォータと 20 KiB 上限を適用する受付制御で、配送順序や p99 は保証しません。
 
 ### 4. R12 負荷試験と証跡
-`cargo run --locked --bin edi-check-capacity < observation.json` は `evaluate_capacity_benchmark` の判定を実行し、不足・不合格なら非ゼロで終了します。入力は同一の一意な取引集合を集計した JSON です。
+正式判定には、事前に固定した計画と原ログを一度に検査する `edi-collect-capacity --qualify` を使います。`edi-check-capacity < observation.json` は別途集計した同一母集団のヒストグラムを診断するためのもので、原ログとの一致は検査できません。
 
 | キー | 測定内容 |
 | --- | --- |
@@ -40,7 +45,104 @@ EDI 運用において「HTTP 202 や AS2 MDN が返ったこと」と「相手�
 | `ingress_ms` / `processing_ms` | ゲートウェイ受付から永続受領まで（取引先ネットワークを除く）／永続受領から内部コミットまでの各ミリ秒 → 件数。p99 はそれぞれ 500 ms・5,000 ms 以下。 |
 | `completed_by_cell` | セル名 → 内部処理完了件数。稼働セルは完了 0 件でも含める。複数セルで平均完了件数からの各セルの偏差が 15% 以下。 |
 
-各ヒストグラム・セルの件数は投入総数と一致させ、測定環境・UTC 時間窓・元の集計ログ・コミット SHA を併記してください。評価器は入力の整合性を検査しますが、実測データであることは証明しません。`summarize_capacity_samples` とテストの合成データは容量試算・判定検証であり、HorizonDB の実測結果ではありません。ローカル PITR の結果も別の証跡です。月次 99.95% の可用性は運用 SLI とエラーバジェットで別途審査します。
+各ヒストグラム・セルの件数は投入総数と一致させ、測定環境・UTC 時間窓・原ログ・候補コミット SHA を併記してください。最小条件でも 720 万件、原本データだけで約 137 GiB を扱います。隔離した試験環境で、DB・原本ストア・WAL・ログ整列に必要な容量を別途確保してください。判定器は根拠となる入力を突合しますが、実測データであることは証明しません。`summarize_capacity_samples` とテストの合成データは容量試算・判定検証であり、HorizonDB の実測結果ではありません。ローカル PITR の結果も別の証跡です。月次 99.95% の可用性は運用 SLI とエラーバジェットで別途審査します。
+
+**計測ログからの集計:** `edi-collect-capacity` は独立した投入・受領・処理コミットのエクスポートを突合します。各 NDJSON ファイルは `(tenant_id, message_key)` の ASCII 昇順で並べ、行ごとに同じ `message` オブジェクト（`run_id`、`tenant_id`、`message_key`、64 桁の小文字 16 進 `raw_sha256`）を含めます。対象は `order-v1` の一意な取引で、時間窓は 1〜3,600 秒、各行は改行を含めて最大 4,096 バイトです。
+
+| ファイル | 追加フィールドと採取元 |
+| --- | --- |
+| `run.json` | `run_id`、`start_unix_us`、`window_seconds`、`active_cells`（完了ゼロのセルも含む）、`drivers`（例: `[{"driver_id":"load_a","tenant":"a","cell":"cell-a","rate_per_second":1000}]`）。各ドライバーは `active_cells` の要素と完全に一致する `cell` を 1 つ指定する。実行前に全ドライバーと時間窓を固定する。投入予定数は各ドライバーの毎秒件数 × 時間窓。 |
+| `offers.ndjson` | `offered_unix_us` は HTTP ライブラリ呼び出し直前の時刻、`http_status` は応答コード（応答を得られない場合は `null`）。`http_timing.completed_unix_us` はヘッダー取得またはエラーをクライアントで観測した UTC 時刻、`elapsed_us` は呼び出しからその観測までの単調時計による所要時間。診断用で、容量判定には使わない。失敗分も落とさない。 |
+| `receipts.ndjson` | 各行のトップレベルの `cell` は受領したゲートウェイの `EDI_R12_CELL_ID`。`accepted_unix_us`、`durable_unix_us`、`payload_bytes` はゲートウェイ受付と原本保存・受領コミット成功の時刻、および原本のバイト長。`ingress_elapsed_ns` は同じ区間を単調時計で測ったナノ秒の所要時間で、集計に必須。診断用の `phases_us` も記録する。 |
+| `commits.ndjson` | `committed_unix_us`、`cell`。内部処理を実際にコミットした時刻とセル。投入窓の終了後に完了した取引も含める。常駐ワーカーの新規ログには診断用の `worker` も記録する。 |
+
+計画確定時に `shasum -a 256 run.json`（または `sha256sum run.json`）でファイルの SHA-256 を計算し、原本と 64 桁の小文字 16 進ダイジェストを別々に保存します。同じ保存済みダイジェストを、全 `edi-r12-load`、`edi-r12-apply`、`edi-collect-capacity` プロセスの `EDI_R12_PLAN_SHA256` に設定します。各セルや試験後に再計算した値で置き換えないでください。未設定・不正形式・不一致は送信・処理・集計前に拒否されます。照合対象はファイルのバイト列なので、空白や改行だけの変更も不一致になります。
+
+投入前に `cargo run --locked --release --bin edi-collect-capacity -- --check-plan run.json` で時間・レート・セル配分を事前確認します。成功時は何も出力しません。計画だけの確認であり、容量の合格ではありません。
+
+全書き込みプロセスを停止してから、投入・受領・処理を種別ごとに結合・整列します。所有者限定の作業ディレクトリに新規出力名を指定してください。整列ツールは Python 3 と GNU/BSD `sort` を使い、出力先と同じファイルシステムに一時データを退避します。空き容量は各種別の原ログ合計の数倍を確保してください。原ログは変更せず、重複も取り除かないため、集計器が重複を検出できます。
+
+```bash
+python3 -B -m quality.sort_r12_logs offers.ndjson driver-a.offers.ndjson driver-b.offers.ndjson &&
+python3 -B -m quality.sort_r12_logs receipts.ndjson RUN.cell-a.receipts.ndjson RUN.cell-b.receipts.ndjson &&
+python3 -B -m quality.sort_r12_logs commits.ndjson RUN.cell-a.commits.ndjson RUN.cell-b.commits.ndjson &&
+cargo run --locked --release --bin edi-collect-capacity -- --qualify \
+  run.json offers.ndjson receipts.ndjson commits.ndjson > verdict.json
+```
+
+`--qualify` は投入の全件突合と判定条件を満たした場合にのみ結果 JSON を出力します。失敗時は非ゼロ終了するため、リダイレクト先のファイルが存在するだけでは合格としません。診断用のヒストグラムが必要なら、同じ原ログにオプションなしで集計器を実行します。
+
+集計器は投入ログの `message_key` からドライバーを特定し、テナント、7 桁の連番（1 始まり）、投入予定秒を照合します。すべての集計モードで、受領・処理コミットの各行のトップレベルの `cell` はドライバーの計画上の `cell` と一致する必要があります。これらの項目がない旧計画や旧ログは拒否されます。ファイル名、セル一覧、他のログから推測して補完しないでください。予定ドライバーの欠落・重複・原本ハッシュ不一致・時系列逆転・`201` 以外の応答も拒否し、完了ゼロのセルは残して遅延をミリ秒へ切り上げます。同期された UTC 時計を使用し、計測境界と時計誤差を記録してください。クライアント往復時間や SQL のトランザクション開始時刻はコミット時刻の代用になりません。集計器は負荷を生成せず、時刻やログの真正性も証明しません。元ログとそのハッシュも別途保管してください。
+
+**受領・処理ログの採取:** 隔離した試験でのみ、`edi-local-gateway` の JSON `POST /orders` と処理側の `edi-r12-apply`（単件処理では `edi-p2-apply`）に `EDI_R12_RUN_ID`、`EDI_R12_CELL_ID`、`EDI_R12_EVIDENCE_DIR` の 3 変数を設定します。保存先は所有者限定（`0700`）のローカルディレクトリの絶対パスです。各セルで実行 ID を共有し、計測対象の `message_key` は `<run_id>-` で始めます。
+
+各プロセスは `RUN.CELL.receipts.ndjson` または `RUN.CELL.commits.ndjson` に追記します。受付は認証済み本文を読み終えた時点、永続受領と処理完了は各コミット成功がプロセスへ返った時点です。初回受領と成功した内部コミットだけを記録し、ログ障害で確定済み取引を再試行しません。障害のあった測定は不採用とし、欠損を補完しないでください。停止後にセル別ファイルを種別ごとに結合・整列し、投入側が別途記録した `offers.ndjson` と突合します。AS2・P3 診断／held 経路は対象外です。
+
+`edi-r12-apply` は内部コミット直後に記録を作成し、有界キューから別スレッドで追記します。キューが満杯ならワーカーは待機し、ログは捨てません。正常終了はキュー内の全件の追記が成功した場合に限ります。異常停止では確定済み取引の未追記ログが残り得るため、全ワーカーの終了コードを確認し、欠損があれば試験を不採用にしてください。
+
+R12 証跡を有効にしたゲートウェイも、DB コミット後に初回受領のログを有界キューに渡し、別スレッドで追記します。満杯時は空きを待ちます。全ドライバーの終了後、ゲートウェイを `SIGTERM` または `SIGINT` で停止し、キューの全件追記とログ同期を終えて終了コード `0` を返すまで待ってください。追記・同期の失敗は非ゼロ終了になります。異常停止や証跡欠損があった試験は不採用です。HTTP `201` は原本と DB 受領の確定を示し、診断ログの書き込み完了は示しません。
+
+受付 p99 には `ingress_elapsed_ns` をミリ秒に切り上げた値を使います。この項目がない旧ログは、UTC 時刻の差で代用せず拒否します。処理遅延とキュー滞留には引き続き同期された UTC 時刻が必要です。`phases_us` は同じ単調時計による区間別の診断値です。`dispatch` は受付から DB 接続開始、`connection` は接続・テナント認可、`prepare` は注文解析とハッシュ計算、`raw_store` は原本保存、`receipt_commit` は DB 受領処理とコミットです。遅い受領は個々の行で内訳を比較し、区間別の p99 は足し合わせないでください。
+
+初回の試験受領で証跡をキューに渡した `201` 応答には、ゲートウェイが `X-EDI-R12-Receipt-Timing` を付けます。ドライバーはこれを `http_timing.receipt_response_us` に記録します。`receipt_evidence` は永続受領の計測点から証跡の生成・キュー投入完了まで（満杯時の待ち時間を含み、別スレッドの追記時間は含みません）、`blocking_tail` はその後の DB 接続の終了などを含むブロッキング処理の残り、`resume_handler` は HTTP ハンドラーが再開するまでです。以前の同期版では `receipt_evidence` は追記完了まででした。単位は単調時計によるマイクロ秒で、応答の送信やクライアントでの観測までは測らず、容量判定には使いません。
+
+ローカル原本保存では `phases_us.local_raw` に `raw_store` の内訳を記録します。`stage` は原本の検証から一時ファイルへの書き込みまで、`file_sync` はファイル同期、`publish` は上書きなしの公開と必要に応じた既存原本の照合、`tenant_dir_sync` は公開先（テナントまたは分割先）の同期、`root_dir_sync` は原本ルートの同期です。分割方式は初期化時に階層を同期し、公開時はファイルを追加したバケットだけを同期するため、`root_dir_sync` は `0` です。試験中は階層を変更しないでください。これらの値はスケジューリング待ちも含み、Blob Storage や旧ログにはなく、`raw_store` には加算しません。
+
+macOS のローカル保存では、同期済みの一時ファイルをハードリンクで公開してから一時名を削除します。ハードリンク非対応時は従来方式に戻り、どちらも既存原本を上書きせず、受領コミット前に公開先を同期します。平坦方式では原本ルートも同期します。クラッシュで一時名が残ることはありますが、同期前に受領は確定しません。
+
+常駐ワーカーの `worker.phases_us` は、処理に成功したリース取得試行の開始から内部コミットまでを単調時計で測ります。`claim_query` と `claim_commit` はリースの取得 SQL とコミット、`raw_load` と `prepare` は原本の読み込みと読み込み後の検証・解析、`business_sql` と `business_commit` は業務処理 SQL とコミットです。`worker.claim_started_unix_us` と `durable_unix_us` の差は、時計が同期している場合に限り取得前の待ち時間の目安になります。リース取得試行が受領時刻の記録より先に始まることもあり、負の差を処理遅延として扱いません。単件処理・旧ログでは `worker` はなく、容量判定には使いません。
+
+`worker.since_previous` は、同じワーカープロセスの前回の証跡記録開始から今回の成功リース取得試行の開始までを単調時計で分解します。`previous_evidence_us` は前回の証跡の生成とキュー投入（満杯時の待機を含む）で、別スレッドの追記時間は含みません。`empty_attempts` / `empty_claim_us` は取得対象がなかった試行の回数・合計時間、`poll_sleep_us` はその後の待機、`other_us` は残りです。スケジューリング待ちも含み、同一プロセスの最初のコミットとこの計測の導入前のログにはありません。容量判定には使いません。
+
+ローカル保存では `worker.local_raw_load_us` に `raw_load` の内訳を記録します。`open` はパス解決とファイルを開くまで、`read` は上限付き読み取りとファイルのクローズ、`verify` は原本サイズとハッシュの照合です。スケジューリング待ちも含むため、純粋なディスク I/O 時間ではありません。Blob Storage と旧ログではこの内訳はなく、`raw_load` に加算しません。
+
+**試験データの投入:** `cargo build --locked --release --features partner-https --bin edi-r12-load` で事前にビルドし、`target/release/edi-r12-load run.json driver.json new-offers.ndjson > driver-summary.json` を実行します。所有者限定（`0600`）の `driver.json` には `driver_id`、`endpoint`（`https://127.0.0.1:PORT/orders`）、`ca_pem`（専用の信頼証明書 1 枚）、`token`（計画に記載したテナントの注文用 Bearer トークン）、`max_in_flight`（1〜1,024）のみを設定します。実行 ID、テナント、開始時刻（10 分以内の未来）、時間枠、投入レートは、ワーカーと集計器にも渡す同じ `run.json` から読み取ります。計画にないドライバーや、計画項目を重複指定した設定は送信前に拒否します。合成注文の固定長 20 KiB 原本以外は送信しません。
+
+複数セルでは実行 ID・UTC 窓をそろえ、各ドライバーの `endpoint` には計画上の `cell` に設定したゲートウェイを指定します。ドライバー ID は一意とし、ASCII 英数字と `_` のみを使います。HTTP `201` 以外やタイムアウトも投入ログに残します。未送信の `skipped` は `skipped_by_reason` で時間枠を外れた `time_window` と、処理中の要求が上限に達した `in_flight_limit` に分けて記録します。再送や後続の秒への繰り越しはせず、1 件でも `201` が確認できない予定分があれば非ゼロ終了するため、その実行は合格扱いにしません。NDJSON は完了順なので、種別ごとに結合・整列してから突合してください。
+
+HorizonDB 試験では、各セルの隔離ホストに `edi-local-gateway --azure-p2` とそのセルのドライバーを置き、ループバック HTTPS で接続します。開始時刻を固定する前にビルド、TLS、試験用 ID、writer と原本ストアへの接続を確認します。資格情報は証跡に含めず、承認済みの試験用 writer・ストア以外には投入しません。
+
+投入スケジューラーは、HTTP 処理とは別のスレッドで、単調時計上の各スロット開始を待ちます。macOS では、OS が省電力のために複数のタイマーをまとめて起こす影響を抑えるため、`kqueue` のワンショットタイマーを使います。他の OS では通常のスレッドスリープを使います。いずれも起床時刻を保証するものではなく、期限は延長しません。`driver-summary.json` の `pacing` は、`time_window` をタスク投入前・実行開始前・リクエスト準備中の時間枠切れと、予定 UTC 秒外に分けます。初回スロットの起床の遅れ（`first_slot_wakeup_late_us`）と、全体の最大起床遅れ・完了済みタスク回収時間・タスク実行開始遅れ・リクエスト準備時間をマイクロ秒で記録します。これはクライアント側の計測で、実際のネットワーク送信時刻ではありません。投入ログの書き込みはスケジューラーと分離し、ログ用の有界キューが満杯になるか、書き込み・同期が失敗した場合は実行を失敗させます。
+
+**試験注文を処理する常駐ワーカー:** 隔離したベンチマーク DB でのみ、DB 所有者が `psql -f db/migrations/0002_r12_ready_inbox.sql` をトランザクション外で適用します。`edi-r12-apply` は起動時に、PostgreSQL 17 上でこの部分インデックスが有効かつマイグレーションの定義と一致することを確認します。同名の別定義は拒否し、計測中にインデックス定義は変更しないでください。ゲートウェイと同じ 3 つの証跡変数に加えて `EDI_R12_PLAN_SHA256` を設定し、投入前から終了後の処理完了まで（最大 3,900 秒）動かしてください。
+
+```text
+edi-r12-apply --local a SOCKET_DIR RAW_ROOT RUN.json DRIVER_ID SECONDS
+edi-r12-apply --azure-p2 a WRITER_FQDN DB_CA_PEM DB_UAMI_CLIENT_ID BLOB_ACCOUNT BLOB_UAMI_CLIENT_ID RUN.json DRIVER_ID SECONDS
+```
+
+Azure モードは `horizondb,azure-blob` 機能と `production-like` 設定が必要です。全ワーカーに、集計器へ渡すものと同じ事前確定済みの `RUN.json` を渡します。ワーカーは実行 ID を照合し、テナントと `EDI_R12_CELL_ID` が指定した `DRIVER_ID` の計画に一致することを確認します。`active_cells` にあるだけでは一致とみなしません。`<run_id>-<driver_id>-` に続く 7 桁の連番が `1` から `window_seconds × rate_per_second` までの注文だけを取得します。各プロセスは接続を再利用し、同じ対象に複数プロセスを配置できます。ロック中・未失効の行を飛ばし、処理・証跡エラーは非ゼロ終了します。期限後は新規リースを取りませんが、処理中の 1 件は完了することがあります。終了件数だけでは負荷試験の合格にならず、独立した全ログを集計器で突合します。
+
+`SECONDS` は投入開始ではなくワーカーの処理ループ開始から数えます。60 分の試験で `3900` 秒を指定し、開始 120 秒前に処理ループへ入れば、計画終了後に 180 秒の残処理時間を確保できます。
+
+**ローカル原本保存の 16 分割（任意）:** `development-test` の隔離 R12 試験でのみ使用します。新規の試験 DB と、既存の所有者限定ディレクトリ配下の未作成パス `NEW_RAW_ROOT` を指定してください。先に初期化を完了し、同じ原本ルートをゲートウェイと全ワーカーに指定します。
+
+```text
+edi-r12-apply --init-local-sharded NEW_RAW_ROOT
+edi-local-gateway --r12-local-sharded SOCKET_DIR NEW_RAW_ROOT TLS_CERT_PEM TLS_KEY_PEM CREDENTIALS_JSON
+edi-r12-apply --local-sharded a SOCKET_DIR NEW_RAW_ROOT RUN.json DRIVER_ID SECONDS
+```
+
+ゲートウェイとワーカーには同じ R12 証跡設定が必要です。初期化時に原本ルートとディレクトリ階層を同期します。原本は `<tenant>/<SHA-256 の先頭 1 桁>/<SHA-256>` に保存され、原本ファイルと公開先ディレクトリの同期後に受領を確定します。既存ルートは初期化できず、通常のゲートウェイと `--local` ワーカーは分割済みルートを拒否します。旧形式の移行や AS2 には使えません。初期化が中断した場合は再利用せず、別の新規パスで初期化してください。
+
+**キュー滞留と WAL の証跡:** 容量判定の JSON とは別に、次の証跡を保存します。
+
+```bash
+cargo run --locked --release --bin edi-collect-capacity -- --queue-samples \
+  run.json offers.ndjson receipts.ndjson commits.ndjson > queue.json
+```
+
+`queue.json` は投入窓の開始から終了時刻まで、1 秒ごとに、全セルの永続受領済み・内部コミット前の件数（`uncommitted`）と最古の滞留時間（`oldest_age_us`、空なら `null`）を再構成します。処理中も含み、未処理行のみの DB キューや瞬間最大値ではありません。`last_commit_unix_us` には投入窓終了後の完了も反映します。照合が不完全な場合は出力しません。
+
+WAL は隔離環境の各 writer で投入前・試験中・処理完了後に採取します。writer ごとに新しいファイルを用意し、計画と同じ `run_id`、同じ接続先、一意の `writer_id` を指定して採取コマンドを繰り返します。採取と全件突合が終わったら、同じ実行の `queue.json` を渡して差分を作成します。
+
+```bash
+psql -XqAt -v run_id=r12-benchmark-01 -v writer_id=cell-a-writer 'service=r12_isolated_writer' \
+  -f quality/r12_wal_sample.sql >> wal.cell-a.ndjson
+python3 -B -m quality.r12_wal_delta queue.json wal.cell-a.ndjson > wal-delta.cell-a.json
+```
+
+差分ツールは全行の実行 ID を照合し、投入開始より前、投入窓内、投入終了と全セルの最終コミットの両方以降の標本を必須とします。writer ラベル・WAL タイムライン・起動時刻・統計リセット時刻の変化、スタンバイ、採取時刻の逆転や重複、LSN やカウンターの減少も拒否します。出力は最初と最後の標本の差分で、連続採取や writer ラベル・時計の真正性を証明するものではありません。`pg_stat_wal` の累積カウンターは DB やテナント単位ではなく writer 全体で、反映は遅れることがあります。`wal_lsn_advance_bytes` は WAL の挿入位置の進みで、アプリ単独の WAL バイト数ではありません。CPU・I/O・費用・AI クォータの実測は別途必要です。
 
 CI は `scripts/run-quality-gates.sh --pr` / `--nightly` でコマンド・結果・ログハッシュを記録します。マニフェストの `invariants_verified` はクリーンなコミットで必要ゲートがすべて通過した項目だけを列挙し、リリース可否や Azure 実測を示しません。旧マニフェストは比較用に `quality/evidence/legacy-manifest.json` に保持しています。
 
@@ -91,7 +193,7 @@ CI は `scripts/run-quality-gates.sh --pr` / `--nightly` でコマンド・結�
 
 ## 4.4 フレームワーク導入管理者向け：実本番移行時の最終チェックリスト
 
-本リポジトリのフレームワーク実装（P0〜P6 のコア実装・IaC・検証スイート・閉域/HA/PITR 実機実証）はすべて完了しています。管理者が自組織の本番環境を立ち上げる際は、以下の**環境固有の外部接続・組織設定**を実施してください。
+本リポジトリは P0〜P6 の参照実装・IaC・検証スイートを提供します。ローカル検証や過去のラボ結果だけで、現在の候補を本番承認しないでください。候補コミットの品質ゲート、対象構成の R01〜R18 証跡、および上記の 3 者承認が必要です。特に R12 は承認済みの隔離 HorizonDB 環境で実測し、AS2 を使用する場合は本番経路への統合と取引先との相互運用を別途検証してください。そのうえで、以下の**環境固有の外部接続・組織設定**を実施します。
 
 - [ ] **本番 GitHub リポジトリと Entra OIDC フェデレーションの設定**（[`labs/p3/release/README.md`](../../labs/p3/release/README.md)）
   - 組織の正規 GitHub リポジトリの Protected Environment（承認者設定）と、本番デプロイ用 UAMI の Federated Credential（subject/issuer/audience）を紐付け、本番 ACR への署名済みイメージ昇格を有効化する。

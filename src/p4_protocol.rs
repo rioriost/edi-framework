@@ -114,6 +114,26 @@ pub struct VerifiedAs2Envelope<'a> {
 }
 
 impl<'a> VerifiedAs2Envelope<'a> {
+    pub(crate) fn parse(
+        tenant: Tenant,
+        agreement_id: &str,
+        (sender, recipient, message_id): (&str, &str, &str),
+        raw_wire_bytes: &'a [u8],
+        wire_sha256: String,
+        parser: impl FnOnce(&[u8]) -> Result<Order, P4Error>,
+    ) -> Result<Self, P4Error> {
+        Ok(Self {
+            tenant,
+            agreement_id: agreement_id.to_owned(),
+            as2_from: sender.to_owned(),
+            as2_to: recipient.to_owned(),
+            message_id: message_id.to_owned(),
+            wire_sha256,
+            order: parser(raw_wire_bytes)?,
+            raw_wire_bytes,
+        })
+    }
+
     pub fn tenant(&self) -> Tenant {
         self.tenant
     }
@@ -132,6 +152,10 @@ impl<'a> VerifiedAs2Envelope<'a> {
 
     pub(crate) fn raw_wire_bytes(&self) -> &'a [u8] {
         self.raw_wire_bytes
+    }
+
+    pub(crate) fn as2_identifiers(&self) -> (&str, &str, &str) {
+        (&self.as2_from, &self.as2_to, &self.message_id)
     }
 
     pub(crate) fn committed_disposition(&self) -> As2Mdn {
@@ -278,16 +302,15 @@ where
         ));
     }
 
-    Ok(VerifiedAs2Envelope {
+    VerifiedAs2Envelope::parse(
         tenant,
-        agreement_id: agreement.agreement_id.clone(),
-        as2_from: agreement.as2_from.clone(),
-        as2_to: agreement.as2_to.clone(),
-        message_id: req.message_id.to_owned(),
-        wire_sha256: computed_mic,
-        order: parser(req.raw_wire_bytes).map_err(|e| (e, None))?,
-        raw_wire_bytes: req.raw_wire_bytes,
-    })
+        &agreement.agreement_id,
+        (&agreement.as2_from, &agreement.as2_to, req.message_id),
+        req.raw_wire_bytes,
+        computed_mic,
+        parser,
+    )
+    .map_err(|e| (e, None))
 }
 
 /// Parses a bounded synthetic EDIFACT ORDERS D.96A interchange into a canonical `domain::Order`.
@@ -1385,37 +1408,25 @@ pub struct CapacityBenchmarkResult {
     pub processing_p99_ms: u64,
 }
 
-/// Qualifies the standard R12 load run, not monthly availability. Histogram counts
-/// and cell completions must match the offered cohort; retries are not new offers.
-pub fn evaluate_capacity_benchmark(
-    observation: &CapacityBenchmarkObservation,
-) -> Result<CapacityBenchmarkResult, P4Error> {
+fn benchmark_offer_count(offered_per_second: &[u64]) -> Result<u64, P4Error> {
     use P4Error::InvalidCapacityBenchmark as Invalid;
 
-    let observed_seconds = observation.offered_per_second.len();
-    if observed_seconds < 3_600
-        || observation
-            .offered_per_second
-            .iter()
-            .any(|&rate| rate < 2_000)
-    {
+    if offered_per_second.len() < 3_600 || offered_per_second.iter().any(|&rate| rate < 2_000) {
         return Err(Invalid(
             "expected at least 2,000 messages in each of 3,600 consecutive seconds",
         ));
     }
-    let offered: u128 = observation
-        .offered_per_second
+    let offered = offered_per_second
         .iter()
         .map(|&n| u128::from(n))
-        .sum();
-    let completed_messages =
-        u64::try_from(offered).map_err(|_| Invalid("message count overflow"))?;
-    if observation.payload_bytes.len() != 1
-        || observation.payload_bytes.get(&MAX_ENVELOPE_BYTES) != Some(&completed_messages)
-    {
-        return Err(Invalid("expected exactly 20 KiB for every offered message"));
-    }
-    let cells = &observation.completed_by_cell;
+        .sum::<u128>();
+    u64::try_from(offered).map_err(|_| Invalid("message count overflow"))
+}
+
+fn benchmark_cell_balance(cells: &BTreeMap<String, u64>, offered: u64) -> Result<(), P4Error> {
+    use P4Error::InvalidCapacityBenchmark as Invalid;
+
+    let offered = u128::from(offered);
     if cells.len() < 2
         || cells.keys().any(|name| name.trim().is_empty())
         || cells.values().map(|&n| u128::from(n)).sum::<u128>() != offered
@@ -1432,7 +1443,33 @@ pub fn evaluate_capacity_benchmark(
     {
         return Err(Invalid("cell imbalance exceeds 15% of the mean"));
     }
+    Ok(())
+}
 
+/// Rejects plans whose scheduled offers or expected cell counts cannot qualify.
+/// Passing this check says nothing about execution or measured latencies.
+pub fn validate_capacity_benchmark_plan(
+    offered_per_second: &[u64],
+    planned_by_cell: &BTreeMap<String, u64>,
+) -> Result<(), P4Error> {
+    benchmark_cell_balance(planned_by_cell, benchmark_offer_count(offered_per_second)?)
+}
+
+/// Qualifies the standard R12 load run, not monthly availability. Histogram counts
+/// and cell completions must match the offered cohort; retries are not new offers.
+pub fn evaluate_capacity_benchmark(
+    observation: &CapacityBenchmarkObservation,
+) -> Result<CapacityBenchmarkResult, P4Error> {
+    use P4Error::InvalidCapacityBenchmark as Invalid;
+
+    let completed_messages = benchmark_offer_count(&observation.offered_per_second)?;
+    if observation.payload_bytes.len() != 1
+        || observation.payload_bytes.get(&MAX_ENVELOPE_BYTES) != Some(&completed_messages)
+    {
+        return Err(Invalid("expected exactly 20 KiB for every offered message"));
+    }
+    benchmark_cell_balance(&observation.completed_by_cell, completed_messages)?;
+    let offered = u128::from(completed_messages);
     let p99 = |histogram: &BTreeMap<u64, u64>| -> Result<u64, P4Error> {
         let count: u128 = histogram.values().map(|&n| u128::from(n)).sum();
         if count != offered {
@@ -1458,7 +1495,7 @@ pub fn evaluate_capacity_benchmark(
         ));
     }
     Ok(CapacityBenchmarkResult {
-        observed_seconds,
+        observed_seconds: observation.offered_per_second.len(),
         completed_messages,
         ingress_p99_ms,
         processing_p99_ms,

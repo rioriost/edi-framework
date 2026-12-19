@@ -9,14 +9,14 @@ An enterprise-grade, formally specified reference framework (v1.0.0) for buildin
 
 > **Reference release (v1.0.0)**
 >
-> The repository contains reference implementations and checks for P0–P6. Local checks do not establish managed-service capacity or production readiness. The HorizonDB 60-minute load target has no measured result in this repository, and production AS2 still requires a MIME/CMS integration and partner interoperability testing.
+> The repository contains reference implementations and checks for P0–P6. Local checks do not establish managed-service capacity or production readiness. The HorizonDB 60-minute load target has no measured result in this repository. The opt-in loopback `/as2` route issues signed synchronous receipts for a limited profile; production gateway integration and partner interoperability testing are still required.
 
 ---
 
 ## Key Capabilities for System Administrators
 
 1. **Strict Transactional EDI Invariants (`INV-01`–`INV-08`)**
-   - **Raw-Before-ACK Persistence**: Ingress persists the exact payload in the configured raw store and commits a PostgreSQL receipt before HTTPS `202` or a positive AS2 receipt descriptor. The descriptor is not a signed wire MDN.
+   - **Raw-Before-ACK Persistence**: Ingress persists the exact payload in the configured raw store and commits a PostgreSQL receipt before HTTPS `202` or a positive AS2 receipt. The local AS2 signer can produce a CMS-signed synchronous MDN after that commit.
    - **Zero Duplicate Effects & Zero Unsafe Auto-Resends**: Enforces exactly-once business order application across worker crashes (`SIGKILL`) and broker redeliveries, and strictly blocks automatic resends when partner egress outcomes are `UNKNOWN`.
    - **Formal Checks**: **Lean 4** (`spec/lean/`) includes an oracle compared against PostgreSQL 17 traces. **TLA+/TLC** (`spec/tla/`) separately checks bounded safety and liveness scenarios.
 2. **Two Selectable Multi-Tenant Isolation Models**

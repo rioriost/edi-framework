@@ -93,6 +93,7 @@
     },
     "artifacts": {
       "type": "array",
+      "description": "The repository verifier requires every path in the generating revision's tracked evidence inventory exactly once, with its assigned role, byte length and SHA-256.",
       "minItems": 1,
       "items": {
         "type": "object",

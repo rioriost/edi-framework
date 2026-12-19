@@ -1,6 +1,8 @@
+pub mod as2_mdn;
 #[cfg(feature = "azure-blob")]
 mod azure_blob;
 mod broker;
+pub mod capacity_trace;
 mod deployment_profile;
 pub mod domain;
 #[cfg(feature = "horizondb")]
@@ -25,5 +27,5 @@ pub use horizondb::P3HaDiagnostics;
 pub use pipeline::{
     Acknowledgment, Claim, Delivery, Error, Event, Receipt, Session, Tenant, Transport,
 };
-pub use raw::RawStore;
+pub use raw::{RawStore, ShardedRawStore};
 pub use tenancy::TenancyMode;

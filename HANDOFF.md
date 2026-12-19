@@ -73,10 +73,13 @@
 基本設計 v0.4（§4.2–4.3、§6、§7、§8、§9.4–9.6、§10）および配備計画 §2 の P4・P5・P6 要件に対応する Rust コア実装とエンドツーエンド受入試験を追加・検証した。
 
 - **P4 プロトコル・マルチセル・容量評価モジュール（[`src/p4_protocol.rs`](src/p4_protocol.rs)）**:
-  - **AS2 受領と EDI 正規化**: SHA-256 MIC 照合と単一明細の EDIFACT D.96A `ORDERS` / X12 `850` の正規化を行う。`receive_verified_as2` は原本と DB 受領の永続化後に未署名の肯定受領情報を返す。MIME/CMS と署名付き MDN は未実装。
+  - **AS2 受領と EDI 正規化**: SHA-256 MIC 照合と単一明細の EDIFACT D.96A `ORDERS` / X12 `850` の正規化を行う。開発用ループバック HTTPS では、明示設定した `/as2` が専用 Bearer トークンで取引先を認証し、未署名・未暗号化・未圧縮ペイロードの原本保存と DB 受領コミット後に CMS 署名付き同期 MDN を返す。実取引先との検証および本番ゲートウェイへの組み込みは未実施。
   - **4 軸分離 ACK（`MultiAxisDeliveryTracker`）**: 再送開始時に送信世代を進め、遅延した旧世代の MDN を新しい試行に適用しない。受領 ACK と機能・業務 ACK は区別する。
   - **マルチセル移行（`CellControlPlane`）**: 送信元の DB 書込と外部送信の双方のフェンスおよび差分ダイジェストを確認してからルーティング世代を進める。`FairTenantScheduler` はテナント別時間窓クォータによる受付制御。
-  - **R12 負荷判定（`evaluate_capacity_benchmark`）**: 20 KiB・毎秒 2,000 件以上を 60 分連続、受付／処理 p99 ≤ 500／5,000 ms、複数セルの平均からの偏差 ≤ 15% を同一母集団の集計で判定する。9 セルは試算であり、合成データのテストは HorizonDB の実測でも月次 SLO の証明でもない。入力仕様は[管理者ガイド](docs/admin/04-protocols-ai-and-release-governance.md#4-r12-負荷試験と証跡)を参照。
+  - **R12 負荷判定（`evaluate_capacity_benchmark`）**: `edi-r12-load` が 20 KiB の合成注文を投入し、`edi-r12-apply` が試験ドライバーのキーだけを処理する。`edi-collect-capacity` は HTTP `201` を確認した全投入を永続受領・処理コミットと突合する。評価器は毎秒 2,000 件以上を 60 分連続、受付／処理 p99 ≤ 500／5,000 ms、複数セルの平均からの偏差 ≤ 15% を検査する。9 セルは試算であり、ローカル HTTPS と PostgreSQL 17 の検証は HorizonDB の実測でも月次 SLO の証明でもない。入力仕様は[管理者ガイド](docs/admin/04-protocols-ai-and-release-governance.md#4-r12-負荷試験と証跡)を参照。
+  - **R12 ローカル持続負荷（2026-12-19 JST、合格証跡ではない）**: 共有 macOS 上の PostgreSQL 17.12 で、2 セル合計毎秒 200 件を 300 秒、各セル 2 ドライバー・2 ワーカーで比較。同じバイナリでセルあたりの同時実行上限を 32 → 64 とした結果、予定 60,000 件のうち HTTP `201`・永続受領・処理コミットが一致した件数は 59,760 → 59,347 件、受理分の受付 p99 は 270 → 790 ms、処理 p99 は 0.198 → 17.407 秒。両試行とも投入欠損で集計器が正式な観測・キュー報告を拒否した。
+  - **R12 の滞留と再測定条件**: 64 枠の試行では受理分だけでも未コミットが 1 秒標本で最大 3,197 件。処理時間上位 1% の合計の 99.9% はリース取得試行の開始前だった。共有ホスト負荷も高かったため、枠数の因果効果とは断定せず、引き上げは採用しない。次の対照は隔離ホストで同一条件を再現し、原本保存の遅延とワーカーの完了率を同時に比較する。原ログとハッシュはセッションの `files/r12-pinned-evidence-lxbh0fjt/result.json`（32 枠）と `files/r12-pinned-evidence-h8mlyq61/result.json`（64 枠）に保存。
+  - **候補版の R12 セル照合**: 計画の `drivers[].cell` と、受領・処理コミットの `cell` が一致しなければ観測・キュー報告とも拒否する。上記 5 分試験はこの項目を持たない旧形式で、新しい集計器への入力には使わない。新形式ではローカル 2 セルで毎秒 60 件・60 秒の 3,600 件を全件突合し、キュー 61 標本と両 writer の WAL 差分を採取した（セッションの `files/r12-pinned-evidence-_22hvrrj/result.json`）。正式評価器はレート・時間不足で不合格とした。
 - **P5 Supply Chain Graph 投影・HorizonDB AI ガバナンス境界モジュール（[`src/p5_graph_ai.rs`](src/p5_graph_ai.rs)）**:
   - **Supply Chain Graph 投影（`SupplyChainGraphProjection`, `INV-06`）**: 確定済み台帳イベント（`LedgerGraphEvent`）からのみテナント別・順序保証付き（`contiguous_watermark` + `gap_buffer`）でグラフを投影し、欠番がある間は watermark を進めず、staging 再構築＋原子切替（`rebuild_tenant_from_ledger_and_switch`）でいつでも台帳から再構築可能。
   - **会社間グラントと即時失効（`CrossCompanyGrant`, `traverse_shared_orders`, `INV-06`）**: 明示的な `CrossCompanyGrant`（有効期限・失効状態・許可 order ID スコープ）がある場合のみ会社間参照を許可し、`revoke_grant` 後は即座に `GrantRevoked` で遮断。投影ラグ p99 ≤ 60 秒（`60,000 ms`）の鮮度判定を実装。
