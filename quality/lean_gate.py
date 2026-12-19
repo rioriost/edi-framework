@@ -569,6 +569,34 @@ PROOFS = {
         "attested_preview_binds_selection": """∀ (x : AttestedInput) (r : AttestedPreview),
             attestedPreview x = some r → PinsBound x ∧ r.selection = selection x""",
     },
+    "LocalWalEvidence.lean": {
+        "summarize_iff": """∀ (q : Queue) (rows : List Sample) (out : Report),
+            summarize q rows = some out ↔
+            ∃ first rest, rows = first :: rest ∧ QueueValid q ∧ EvidenceValid (windowOf q) first rest ∧
+              out = buildReport (windowOf q) first rest""",
+        "accepted_writer_continuity": """∀ {q : Queue} {rows : List Sample} {out : Report},
+            summarize q rows = some out →
+            (∀ s ∈ rows, s.generation.runId = q.runId ∧ s.inRecovery = false ∧
+              s.generation = out.generation) ∧ rows.Pairwise Advances""",
+        "accepted_brackets_final_commit": """∀ {q : Queue} {rows : List Sample} {out : Report},
+            summarize q rows = some out →
+            out.firstAt < (windowOf q).start ∧
+              (∃ s ∈ rows, (windowOf q).start ≤ s.sampledAt ∧ s.sampledAt < (windowOf q).finish) ∧
+              (windowOf q).finish ≤ out.lastAt ∧ q.lastCommit ≤ out.lastAt""",
+        "accepted_exact_deltas": """∀ {q : Queue} {rows : List Sample} {out : Report},
+            summarize q rows = some out →
+            ∃ first rest, rows = first :: rest ∧
+              let last := rest.getLastD first
+              out.firstAt = first.sampledAt ∧ out.lastAt = last.sampledAt ∧ out.sampleCount = rows.length ∧
+                out.withinCount = withinCount (windowOf q) rows ∧
+                first.counts.bytes + out.delta.bytes = last.counts.bytes ∧
+                first.counts.records + out.delta.records = last.counts.records ∧
+                first.counts.fpi + out.delta.fpi = last.counts.fpi ∧
+                first.counts.lsn + out.delta.lsn = last.counts.lsn""",
+        "accepted_framing_iff": """∀ (queueBytes : Nat) (frames : List Frame),
+            acceptsFraming queueBytes frames = true ↔
+            queueBytes ≤ 1048576 ∧ ∀ f ∈ frames, f.bytes ≤ 4096 ∧ f.newline = true""",
+    },
 }
 
 ORDER_TEST = "tests/local_edi.rs::lean_oracle_matches_rust_and_postgres"
@@ -624,6 +652,7 @@ AUDIT_EVIDENCE_TEST = "tests/lean_audit_evidence.rs::lean_audit_evidence_matches
 AUDIT_CHECKPOINT_TEST = "tests/lean_audit_checkpoint.rs::lean_audit_checkpoint_matches_python"
 AUDIT_NOTICES_TEST = "tests/lean_audit_notices.rs::lean_audit_notices_matches_python"
 CREDENTIAL_EXPIRY_TEST = "tests/lean_credential_expiry.rs::lean_credential_expiry_matches_python"
+WAL_EVIDENCE_TEST = "tests/lean_wal_evidence.rs::lean_wal_evidence_matches_python"
 POSTGRES_EXTRA_TRACES = {
     CAPACITY_CLAIM_TEST: (r"Lean/PostgreSQL: ([1-9][0-9]{0,8}) matched capacity worker claim cohorts\.", 4),
 }
@@ -661,6 +690,7 @@ RUNTIME_TRACE_CASES = {
     AUDIT_CHECKPOINT_TEST: ("audit checkpoint", 85),
     AUDIT_NOTICES_TEST: ("audit notice", 80),
     CREDENTIAL_EXPIRY_TEST: ("credential expiry", 78),
+    WAL_EVIDENCE_TEST: ("R12 WAL evidence", 65),
 }
 TRACE_CASES = CORE_TRACE_CASES.keys() | RUNTIME_TRACE_CASES.keys()
 
@@ -721,6 +751,11 @@ RUNTIME_COVERAGE = {
         "LocalCapacity.size_with_no_effective_capacity", "LocalCapacity.empty_samples_never_pass",
     ), (SAMPLE_STATS_TEST,)),
     "capacity-run-plan": (("LocalCapacity.outside_window_rejected",), (RUN_PLAN_TEST,)),
+    "capacity-wal-evidence": ((
+        "LocalWalEvidence.summarize_iff", "LocalWalEvidence.accepted_writer_continuity",
+        "LocalWalEvidence.accepted_brackets_final_commit", "LocalWalEvidence.accepted_exact_deltas",
+        "LocalWalEvidence.accepted_framing_iff",
+    ), (WAL_EVIDENCE_TEST,)),
     "graph-rebuild-and-freshness": ((
         "LocalGovernanceOps.switch_requires_complete_projection", "LocalGovernanceOps.out_of_range_depth_rejected",
         "LocalGovernanceOps.clock_before_commit_is_not_stale",

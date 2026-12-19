@@ -77,8 +77,11 @@ unset EDI_RECOVERY_RAW_ROOT EDI_FIXTURE_ROUTE_READBACK_EPOCHS
 umask 077
 [[ ! -L target ]] || { echo 'The local harness requires a real target directory.' >&2; exit 1; }
 mkdir -p target
+root=$(pwd -P)
+# Fixture binaries embed CARGO_MANIFEST_DIR, so reuse only this checkout's Cargo outputs.
+export CARGO_TARGET_DIR="$root/target" CARGO_BUILD_BUILD_DIR="$root/target"
 scratch=$(printf 'target/edi-local.%04x%04x' "$RANDOM" "$RANDOM")
-work="$(pwd -P)/$scratch"
+work="$root/$scratch"
 mkdir -m 700 -- "$scratch"
 started=false
 cleanup() {

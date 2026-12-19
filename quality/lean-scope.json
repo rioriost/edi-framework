@@ -24,6 +24,7 @@
     "capacity-run-plan": ["R12 plan window, identity and driver inventory admission", "src/capacity_trace.rs"],
     "capacity-evidence-correlation": ["Run, tenant, cell and key correlation across R12 worker and collector evidence", "src/capacity_trace.rs", "src/bin/edi-collect-capacity.rs"],
     "capacity-worker-claims": ["Actual PostgreSQL claim range, tenant boundary and exclusive live leases for a planned R12 worker", "src/pipeline.rs", "src/bin/edi-r12-apply.rs"],
+    "capacity-wal-evidence": ["Bounded WAL evidence framing, a single writer generation, monotonic samples, offer and final-commit coverage, and exact cumulative deltas", "quality/r12_wal_delta.py", "quality/r12_wal_sample.sql", "quality/shared_helpers.py"],
     "graph-rebuild-and-freshness": ["Complete staging switch, depth limits and watermark freshness", "src/p5_graph_ai.rs"],
     "graph-bounded-traversal": ["Multi-hop grant-aware expansion, edge ownership and evidence aggregation", "src/p5_graph_ai.rs"],
     "evidence-index-and-citations": ["Embedding compatibility, tenant prefilter and citation membership", "src/p5_graph_ai.rs"],

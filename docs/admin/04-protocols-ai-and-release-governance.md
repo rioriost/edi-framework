@@ -142,7 +142,7 @@ psql -XqAt -v run_id=r12-benchmark-01 -v writer_id=cell-a-writer 'service=r12_is
 python3 -B -m quality.r12_wal_delta queue.json wal.cell-a.ndjson > wal-delta.cell-a.json
 ```
 
-差分ツールは全行の実行 ID を照合し、投入開始より前、投入窓内、投入終了と全セルの最終コミットの両方以降の標本を必須とします。writer ラベル・WAL タイムライン・起動時刻・統計リセット時刻の変化、スタンバイ、採取時刻の逆転や重複、LSN やカウンターの減少も拒否します。出力は最初と最後の標本の差分で、連続採取や writer ラベル・時計の真正性を証明するものではありません。`pg_stat_wal` の累積カウンターは DB やテナント単位ではなく writer 全体で、反映は遅れることがあります。`wal_lsn_advance_bytes` は WAL の挿入位置の進みで、アプリ単独の WAL バイト数ではありません。CPU・I/O・費用・AI クォータの実測は別途必要です。
+差分ツールは全行の実行 ID を照合し、投入開始より前、投入窓内、投入終了と全セルの最終コミットの両方以降の標本を必須とします。writer ラベル・WAL タイムライン・起動時刻・統計リセット時刻の変化、スタンバイ、採取時刻の逆転や重複、LSN やカウンターの減少も拒否します。Lean リリースゲートはこれらの決定的な判定、入力のバイト上限と行末の改行、最初・最後の標本の差分を対象とします。厳密な JSON デコード、連続採取、writer ラベルや時計の真正性は証明しません。`pg_stat_wal` の累積カウンターは DB やテナント単位ではなく writer 全体で、反映は遅れることがあります。`wal_lsn_advance_bytes` は WAL の挿入位置の進みで、アプリ単独の WAL バイト数ではありません。CPU・I/O・費用・AI クォータの実測は別途必要です。
 
 CI は `scripts/run-quality-gates.sh --pr` / `--nightly` でコマンド・結果・ログハッシュを記録します。候補コミットのクリーンなチェックアウトで `python3 -B -m quality.check_quality_gates --check-release-evidence DIR MANIFEST_SHA256` を実行すると、必要な nightly ゲートの全件合格とログ・ソース成果物のハッシュを照合できます。`DIR` に `manifest.json` と全ログを置き、`MANIFEST_SHA256` には信頼できる実行元から別途取得したマニフェストのダイジェストを指定してください。`invariants_verified` は必要ゲートが通過した不変条件を列挙します。この照合は Azure 実測や本番承認を代替しません。旧マニフェストは比較用に `quality/evidence/legacy-manifest.json` に保持しています。
 

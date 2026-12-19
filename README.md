@@ -97,7 +97,7 @@ cargo test --locked --lib --test p4_p5_acceptance
 ```
 
 ### 2. Run PostgreSQL 17 Tenancy, Fault-Injection & Physical PITR Recovery Exercises
-Ensure PostgreSQL 17 binaries (`initdb`, `pg_ctl`, `postgres`, `pg_basebackup`) are on `PATH` (or passed via `PG_BIN`). If PostgreSQL cannot bind its Unix-domain socket from a deeply nested directory, run from a shorter physical checkout or extraction path; the harness places the private socket under `target/`.
+Ensure PostgreSQL 17 binaries (`initdb`, `pg_ctl`, `postgres`, `pg_basebackup`) are on `PATH` (or passed via `PG_BIN`). The harness keeps Cargo outputs and its private socket in the checkout's `target/`, even when a shared Cargo output directory is configured. If PostgreSQL cannot bind its Unix-domain socket from a deeply nested directory, run from a shorter physical checkout or extraction path.
 
 ```bash
 # 1) Verify DB ACL, RLS & Entra registration contracts for both shared_rls and database_per_tenant
