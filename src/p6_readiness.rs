@@ -142,6 +142,7 @@ pub enum VerificationStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RegionalDrMeasurement {
     pub primary_region: String,
     pub recovery_region: String,
@@ -168,6 +169,7 @@ impl RegionalDrMeasurement {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RequirementEvidence {
     pub requirement: ReviewRequirementId,
     pub status: VerificationStatus,
@@ -191,6 +193,7 @@ pub enum StakeholderRole {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StakeholderApproval {
     pub role: StakeholderRole,
     pub approver_principal_id: String,
@@ -225,6 +228,7 @@ pub enum ReadinessBlockReason {
     RegionalDrUnverified,
     InvalidRolloutPlan(RolloutPlanError),
     MissingStakeholderApproval(StakeholderRole),
+    DuplicateStakeholderRole(StakeholderRole),
     ApprovalManifestMismatch {
         role: StakeholderRole,
         expected_sha256: String,
@@ -435,11 +439,15 @@ impl TraceabilityMatrix {
         let mut seen_principals: BTreeSet<String> = BTreeSet::new();
 
         for approval in approvals {
-            let principal = approval.approver_principal_id.trim().to_owned();
+            let principal = approval.approver_principal_id.trim().to_ascii_lowercase();
             if !principal.is_empty() && !seen_principals.insert(principal.clone()) {
                 block_reasons.push(ReadinessBlockReason::DuplicateApproverPrincipal(principal));
             }
-            by_role.insert(approval.role, approval);
+            if by_role.insert(approval.role, approval).is_some() {
+                block_reasons.push(ReadinessBlockReason::DuplicateStakeholderRole(
+                    approval.role,
+                ));
+            }
         }
 
         for role in [
@@ -483,6 +491,7 @@ impl TraceabilityMatrix {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignedArtifactBundle {
     pub image_digest: String,
     pub sbom_spdx_sha256: String,
@@ -500,6 +509,7 @@ impl SignedArtifactBundle {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GuardrailThresholds {
     pub max_ingress_p99_ms: u64,
     pub max_processing_p99_ms: u64,
@@ -532,7 +542,7 @@ pub struct RolloutPlan {
 }
 
 impl RolloutPlan {
-    fn validate(&self) -> Result<(), RolloutPlanError> {
+    pub fn validate(&self) -> Result<(), RolloutPlanError> {
         if !is_canonical_sha256(&self.target_sha256) {
             return Err(RolloutPlanError::InvalidTargetDigest);
         }
