@@ -282,7 +282,7 @@ flowchart LR
 | INV-07 | AI cannot commit business effects or bypass approval | Lean approval and advisory policy contracts, Rust oracle comparisons, integration and tool tests |
 | INV-08 | eventual progress or explicit terminal/manual state | Lean settlement/interruption steps and PostgreSQL conformance; separate TLC liveness under bounded faults and stated fairness and partner assumptions |
 
-The [release traceability inventory](../quality/invariants-traceability.json) requires exact, axiom-free Lean contracts and executed implementation comparisons for all eight IDs. This coverage is of the invariant inventory: the proofs are about models and the executable comparisons exercise selected Rust/SQL paths. Deployment-specific behavior is qualified separately.
+The [release traceability inventory](../quality/invariants-traceability.json) requires exact, axiom-free Lean contracts and executed implementation comparisons for all eight IDs. The independent [Lean scope inventory](../quality/lean-scope.json) also includes deterministic implementation contracts beyond those invariants. Release evidence must cover every listed contract. The proofs are about models and the comparisons exercise selected implementation paths; deployment-specific behavior is qualified separately.
 
 Lean spec shape (illustrative pseudocode; not checked):
 

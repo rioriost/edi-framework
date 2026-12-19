@@ -218,7 +218,9 @@ All eight canonical invariants (`INV-01`–`INV-08`) require both Lean model pro
 
 Nightly evidence must include five passing comparisons: at least 111 order vectors (persisted acceptances and rejections), 116 ledger transitions, and 202 delivery transitions against Rust and PostgreSQL 17 with the repository migrations; plus 44 graph and 70 AI policy vectors against the Rust APIs. Both the runner and the saved-evidence verifier reject missing, skipped, undersized, or repeated evidence, even if the command reports success.
 
-Coverage is 8/8 invariant IDs, not all Rust/SQL paths or deployed Azure behavior. For `INV-08`, Lean proves the modeled settlement and interruption steps; separate TLC gates check bounded progress under stated fairness and settlement assumptions. Keep the models and implementation comparisons aligned. Earlier evidence cannot qualify a change to the proof or test policy.
+The [Lean scope inventory](../../../quality/lean-scope.json) lists deterministic contracts and their implementation paths independently of the proof registry. Add newly identified eligible contracts to this inventory even before they have evidence. Nightly manifests record the required and verified IDs; release admission rejects any missing ID, including contracts without a registered proof or comparison. Only count executed, passing evidence on a clean checkout of the candidate commit.
+
+The percentage is contract-family coverage, not path coverage or a proof of all Rust/SQL behavior. For `INV-08`, Lean proves the modeled settlement and interruption steps; separate TLC gates check bounded progress under stated fairness and settlement assumptions. The scope inventory records what requires separate runtime or operational evidence. Keep the contracts, proofs and implementation comparisons aligned; earlier evidence cannot qualify a change to any of them.
 
 ### Framework prerelease
 

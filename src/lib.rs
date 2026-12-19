@@ -14,6 +14,10 @@ mod pipeline;
 mod raw;
 mod tenancy;
 
+#[cfg(test)]
+#[path = "../tests/lean_support/mod.rs"]
+mod lean_support;
+
 #[cfg(feature = "azure-blob")]
 pub use azure_blob::BlobRawStore;
 pub use broker::{BrokerDelivery, BrokerReceiver, ConsumeOutcome, OutboxMessage};

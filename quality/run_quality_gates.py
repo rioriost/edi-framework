@@ -20,7 +20,7 @@ from quality.check_quality_gates import (
     evidence_checkout,
     validate_evidence_manifest_dict,
 )
-from quality.lean_gate import LEAN_GATES, check_lean_log
+from quality.lean_gate import CAPACITY_CLAIM_TEST, LEAN_GATES, check_lean_log, execution_name, runtime_test_arguments
 from quality.shared_helpers import atomic_write_json, loads_strict_json, sha256_hex
 
 FUZZ_NIGHTLY = "nightly-2026-05-01"
@@ -202,6 +202,9 @@ def run(mode: str, output: Path, base: str) -> int:
         if lean.returncode == 0:
             lean_env["LEAN_BIN"] = lean.stdout.strip()
     check("lean_proofs", [*python, "-m", "quality.lean_gate"], environment=lean_env)
+    check("lean_runtime_trace", ["cargo", "test", "--locked", *runtime_test_arguments(),
+                                 "lean_", "--", "--ignored", "--show-output",
+                                 "--skip", execution_name(CAPACITY_CLAIM_TEST)], environment=lean_env)
 
     if mode == "nightly":
         check("supply_chain", ["cargo", "deny", "--locked", "check"])
@@ -235,6 +238,11 @@ def run(mode: str, output: Path, base: str) -> int:
         print("\n".join(errors), file=sys.stderr)
         return 1
     atomic_write_json(output / "manifest.json", manifest)
+    if mode == "nightly":
+        scope = manifest["lean_scope"]
+        if missing := set(scope["required"]) - set(scope["verified"]):
+            print(f"Nightly release evidence is missing Lean contracts: {', '.join(sorted(missing))}", file=sys.stderr)
+            return 1
     return int(any(result["status"] != "passed" for result in results))
 
 

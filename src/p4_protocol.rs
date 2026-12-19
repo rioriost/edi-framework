@@ -35,16 +35,22 @@ pub enum P4Error {
     UnsafeAutoResend,
     #[error("control plane unavailable and agreement is not present in verified cache")]
     ControlPlaneUnavailable,
+    #[error("tenant already has a cell route; use migration to change it")]
+    TenantCellAlreadyRegistered,
     #[error("cell migration transition is invalid from the current phase")]
     InvalidMigrationPhase,
     #[error("source cell write and egress fences must both be confirmed before cutover")]
     SourceFenceIncomplete,
     #[error("in-flight deliveries must be drained or parked as UNKNOWN before fencing")]
     InFlightDeliveriesRemain,
+    #[error("parking in-flight deliveries would overflow the UNKNOWN delivery count")]
+    ParkedDeliveryCountOverflow,
     #[error("delta copy digest or count does not match source cell ledger")]
     DeltaVerificationFailed,
     #[error("operation rejected due to stale routing epoch or fenced cell")]
     StaleRoutingEpoch,
+    #[error("routing epoch exhausted; cannot cut over")]
+    RoutingEpochExhausted,
     #[error("tenant rate limit exceeded in fair scheduler")]
     RateLimited,
 }
@@ -1101,6 +1107,7 @@ impl CellControlPlane {
         self.control_plane_online = online;
     }
 
+    /// Creates the initial route. An existing tenant must use migration to change cells or epochs.
     pub fn register_tenant_cell(
         &mut self,
         tenant: Tenant,
@@ -1109,6 +1116,9 @@ impl CellControlPlane {
     ) -> Result<(), P4Error> {
         if !self.control_plane_online {
             return Err(P4Error::ControlPlaneUnavailable);
+        }
+        if self.routes.contains_key(tenant.role()) {
+            return Err(P4Error::TenantCellAlreadyRegistered);
         }
         let tenant_key = tenant.role().to_owned();
         let cell_id = cell_id.into();
@@ -1218,7 +1228,10 @@ impl CellControlPlane {
             return Err(P4Error::InvalidMigrationPhase);
         }
         let parked = entry.in_flight_deliveries;
-        entry.unknown_deliveries_parked += parked;
+        entry.unknown_deliveries_parked = entry
+            .unknown_deliveries_parked
+            .checked_add(parked)
+            .ok_or(P4Error::ParkedDeliveryCountOverflow)?;
         entry.in_flight_deliveries = 0;
         entry.phase = MigrationPhase::Drained;
         Ok(parked)
@@ -1285,12 +1298,16 @@ impl CellControlPlane {
         if !entry.source_db_write_fenced || !entry.source_egress_fenced {
             return Err(P4Error::SourceFenceIncomplete);
         }
+        let epoch = entry
+            .routing_epoch
+            .checked_add(1)
+            .ok_or(P4Error::RoutingEpochExhausted)?;
         let target = entry
             .target_cell_id
             .take()
             .ok_or(P4Error::InvalidMigrationPhase)?;
         entry.active_cell_id = target.clone();
-        entry.routing_epoch += 1;
+        entry.routing_epoch = epoch;
         entry.phase = MigrationPhase::CutOver;
         self.verified_cache
             .insert(tenant.role().to_owned(), (target, entry.routing_epoch));

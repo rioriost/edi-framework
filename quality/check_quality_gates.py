@@ -28,7 +28,19 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from quality.lean_gate import (  # noqa: E402
-    INVARIANT_COVERAGE, LEAN_GATES, TRACE_CASES, check_lean_log, proof_names,
+    CORE_TRACE_CASES,
+    INVARIANT_COVERAGE,
+    INVARIANT_LEAN_GATES,
+    LEAN_GATES,
+    POSTGRES_COVERAGE,
+    POSTGRES_EXTRA_TRACES,
+    PROOFS,
+    RUNTIME_COVERAGE,
+    RUNTIME_LEAN_GATES,
+    RUNTIME_TRACE_CASES,
+    TRACE_CASES,
+    check_lean_log,
+    proof_names,
 )
 from quality.shared_helpers import (  # noqa: E402
     loads_strict_json,
@@ -42,9 +54,11 @@ SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
 UTC_ISO_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 ISO_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 TRACEABILITY = pathlib.Path("quality/invariants-traceability.json")
+LEAN_SCOPE = pathlib.Path("quality/lean-scope.json")
+LEAN_CONTRACT_ID = re.compile(r"(?:INV-0[1-8]|[a-z]+[a-z0-9]*(?:-[a-z0-9]+)+)")
 TRACE_GATES = {
     "rust_tests", "lean_proofs", "postgres_trace", "postgres_recovery", "postgres_tenancy",
-    "tlc_safety", "tlc_liveness", "tlc_no_settlement",
+    "tlc_safety", "tlc_liveness", "tlc_no_settlement", "lean_runtime_trace",
 }
 RELEASE_GATES = TRACE_GATES | {
     "fmt", "clippy", "static", "quality_tests", "ruff", "duplication",
@@ -374,6 +388,7 @@ def validate_evidence_manifest_dict(manifest: dict[str, Any], root: pathlib.Path
         "tool_versions",
         "gate_results",
         "invariants_verified",
+        "lean_scope",
         "artifacts",
     }
     missing = required_keys - set(manifest.keys())
@@ -384,7 +399,7 @@ def validate_evidence_manifest_dict(manifest: dict[str, Any], root: pathlib.Path
     if extra:
         errors.append(f"evidence manifest has unexpected keys: {sorted(extra)}")
 
-    if manifest["schema_version"] != "2.0":
+    if manifest["schema_version"] != "2.1":
         errors.append(f"invalid schema_version: {manifest['schema_version']!r}")
     if manifest["repository"] != "rioriost/edi-framework":
         errors.append(f"invalid repository: {manifest['repository']!r}")
@@ -436,6 +451,14 @@ def validate_evidence_manifest_dict(manifest: dict[str, Any], root: pathlib.Path
             root, results, manifest["git_tree_dirty"]
         ):
             errors.append("invariants_verified does not match successful execution evidence")
+        if not errors:
+            try:
+                measured_scope = measure_lean_scope(root, results, manifest["git_tree_dirty"])
+            except (OSError, ValueError) as exc:
+                errors.append(f"invalid Lean eligibility inventory: {exc}")
+            else:
+                if manifest["lean_scope"] != measured_scope:
+                    errors.append("lean_scope does not match required and executed contract coverage")
 
     artifacts = manifest.get("artifacts", [])
     if not isinstance(artifacts, list) or not artifacts:
@@ -504,6 +527,7 @@ def validate_release_evidence(
         return ["release evidence requires nightly mode on a clean checkout"]
 
     errors.extend(check_invariants_traceability(root))
+    errors.extend(check_lean_traceability(root))
     gates = {result["gate_id"]: result for result in manifest["gate_results"]}
     missing, unexpected = RELEASE_GATES - gates.keys(), gates.keys() - RELEASE_GATES
     if missing:
@@ -523,6 +547,9 @@ def validate_release_evidence(
                 errors.append(f"release gate log SHA-256 mismatch: {gate_id}")
             elif gate_id in LEAN_GATES and result["status"] == "passed":
                 errors.extend(check_lean_log(gate_id, log.decode(encoding="utf-8", errors="replace")))
+    scope = manifest["lean_scope"]
+    if missing_contracts := set(scope["required"]) - set(scope["verified"]):
+        errors.append(f"release evidence is missing Lean contracts: {', '.join(sorted(missing_contracts))}")
     return errors
 
 
@@ -665,11 +692,7 @@ def check_invariants_traceability(root: pathlib.Path) -> list[str]:
     expected_inv = {f"INV-0{i}" for i in range(1, 9)}
     if set(INVARIANT_COVERAGE) != expected_inv:
         errors.append("Lean coverage policy must cover all eight canonical invariants")
-    if any(not proofs or not cases for proofs, cases in INVARIANT_COVERAGE.values()):
-        errors.append("each invariant must require both a Lean proof and an implementation trace")
-    if {name for proofs, _ in INVARIANT_COVERAGE.values() for name in proofs} != set(proof_names()):
-        errors.append("Lean coverage policy and required theorem inventory differ")
-    if {case for _, cases in INVARIANT_COVERAGE.values() for case in cases} != set(TRACE_CASES):
+    if {case for _, cases in INVARIANT_COVERAGE.values() for case in cases} != set(CORE_TRACE_CASES):
         errors.append("Lean coverage policy and executable trace inventory differ")
 
     seen_inv: set[str] = set()
@@ -714,7 +737,7 @@ def check_invariants_traceability(root: pathlib.Path) -> list[str]:
             lean_cases = [case for case in cases if case in TRACE_CASES]
             if sorted(lean_cases) != sorted(required_cases):
                 errors.append(f"{inv_id}: must cite its exact required Lean implementation traces")
-            if not LEAN_GATES <= set(groups):
+            if not INVARIANT_LEAN_GATES <= set(groups):
                 errors.append(f"{inv_id}: Lean requires both proof and implementation trace gates")
 
     if seen_inv != expected_inv:
@@ -743,6 +766,62 @@ def check_invariants_traceability(root: pathlib.Path) -> list[str]:
     return errors
 
 
+def read_lean_contracts(root: pathlib.Path) -> set[str]:
+    inventory: Any = loads_strict_json((root / LEAN_SCOPE).read_bytes())
+    if not isinstance(inventory, dict) or set(inventory) != {"contracts", "external_evidence"}:
+        raise ValueError("Lean scope must define contracts and external evidence boundaries")
+    contracts, external = inventory["contracts"], inventory["external_evidence"]
+    if not isinstance(contracts, dict) or not contracts:
+        raise ValueError("Lean scope requires an independent nonempty contract inventory")
+    for name, entry in contracts.items():
+        if (
+            not LEAN_CONTRACT_ID.fullmatch(name) or not isinstance(entry, list) or len(entry) < 2
+            or not all(isinstance(value, str) and value.strip() for value in entry)
+        ):
+            raise ValueError(f"Lean scope contract {name!r} requires a description and implementation paths")
+        for value in entry[1:]:
+            path = pathlib.Path(value)
+            if path.is_absolute() or ".." in path.parts or not (root / path).is_file():
+                raise ValueError(f"Lean scope contract {name} has missing or invalid implementation path {value}")
+    if not isinstance(external, dict) or not external or not all(
+        isinstance(reason, str) and reason.strip() for reason in external.values()
+    ):
+        raise ValueError("Lean scope must justify external evidence boundaries")
+    return set(contracts)
+
+
+def check_lean_traceability(root: pathlib.Path) -> list[str]:
+    errors: list[str] = []
+    scope = INVARIANT_COVERAGE | POSTGRES_COVERAGE | RUNTIME_COVERAGE
+    try:
+        required = read_lean_contracts(root)
+    except (OSError, ValueError) as exc:
+        errors.append(f"invalid Lean eligibility inventory: {exc}")
+    else:
+        if missing := scope.keys() - required:
+            errors.append(f"Lean proofs or traces outside the reviewed inventory: {', '.join(sorted(missing))}")
+    if len(scope) != len(INVARIANT_COVERAGE) + len(POSTGRES_COVERAGE) + len(RUNTIME_COVERAGE):
+        errors.append("Lean coverage contract IDs must be distinct across gate groups")
+    if any(not proofs or not cases for proofs, cases in scope.values()):
+        errors.append("each Lean contract must require both a proof and an implementation trace")
+    if {name for proofs, _ in scope.values() for name in proofs} != set(proof_names()):
+        errors.append("Lean scope and exact theorem inventory differ")
+    if {case for _, cases in RUNTIME_COVERAGE.values() for case in cases} != set(RUNTIME_TRACE_CASES):
+        errors.append("Lean runtime scope and executed trace inventory differ")
+    if {case for _, cases in POSTGRES_COVERAGE.values() for case in cases} != set(POSTGRES_EXTRA_TRACES):
+        errors.append("Lean PostgreSQL scope and executed trace inventory differ")
+    for source, required in [(f"spec/lean/{name}", "") for name in PROOFS] + [
+        (case.split("::", 1)[0], case.rsplit("::", 1)[-1])
+        for case in RUNTIME_TRACE_CASES.keys() | POSTGRES_EXTRA_TRACES.keys()
+    ]:
+        path = root / source
+        if not path.is_file() or (required and not re.search(
+            rf"\bfn\s+{re.escape(required)}\s*\(", path.read_text(encoding="utf-8")
+        )):
+            errors.append(f"missing Lean model or implementation test: {source} {required}".rstrip())
+    return errors
+
+
 # ---------------------------------------------------------------------------
 # Evidence Manifest Builder
 # ---------------------------------------------------------------------------
@@ -758,6 +837,21 @@ TRACKED_EVIDENCE_ARTIFACTS: list[tuple[str, str]] = [
     ("spec/tla/LocalEdi.tla", "formal_spec"),
     ("spec/tla/LocalEdiProgress.tla", "formal_spec"),
     ("src/domain.rs", "product_source"),
+    ("src/lib.rs", "product_source"),
+    ("src/deployment_profile.rs", "product_source"),
+    ("src/tenancy.rs", "product_source"),
+    ("src/broker.rs", "product_source"),
+    ("labs/p3/recovery/derive_checkpoints.py", "product_source"),
+    ("labs/p3/recovery/project_suppression.py", "product_source"),
+    ("labs/p3/recovery/verify_recovery.py", "product_source"),
+    ("labs/p3/edi-ha/watch.py", "product_source"),
+    ("labs/p3/edi-ha/qualify.py", "product_source"),
+    ("labs/p3/edi-ha/inventory.py", "product_source"),
+    ("labs/p3/audit/verify_audit.py", "product_source"),
+    ("labs/p3/audit/export/reconcile_blob.py", "product_source"),
+    ("labs/p3/audit-worm/scripts/probe.py", "product_source"),
+    ("labs/p3/release/verify_release.py", "product_source"),
+    ("labs/p3/release/verify_attested_release.py", "product_source"),
     ("src/as2_mdn.rs", "product_source"),
     ("src/capacity_trace.rs", "product_source"),
     ("src/bin/edi-collect-capacity.rs", "product_source"),
@@ -782,6 +876,9 @@ TRACKED_EVIDENCE_ARTIFACTS: list[tuple[str, str]] = [
     ("tests/local_edi.rs", "property_test"),
     ("tests/local_edi/ledger_trace.rs", "property_test"),
     ("tests/local_edi/governance_trace.rs", "property_test"),
+    ("tests/lean_support/mod.rs", "property_test"),
+    ("tests/test_lean_recovery.py", "property_test"),
+    ("tests/test_lean_audit_evidence.py", "property_test"),
     ("tests/local_edi/capacity.rs", "property_test"),
     ("tests/local_edi/https.rs", "property_test"),
     ("exercises/p3-pitr/tests.rs", "property_test"),
@@ -793,10 +890,17 @@ TRACKED_EVIDENCE_ARTIFACTS: list[tuple[str, str]] = [
     ("quality/run_quality_gates.py", "quality_policy"),
     ("quality/clone-disposition.json", "quality_policy"),
     ("quality/invariants-traceability.json", "quality_policy"),
+    (str(LEAN_SCOPE), "quality_policy"),
     ("quality/evidence-manifest.schema.json", "quality_policy"),
     ("db/migrations/_0001_edi_schema.sql", "sql_migration"),
     ("db/migrations/0001_local_edi.sql", "sql_migration"),
     ("db/migrations/0002_r12_ready_inbox.sql", "sql_migration"),
+    *[(f"spec/lean/{name}", "formal_spec") for name in PROOFS if name not in {
+        "LocalOrder.lean", "LocalLedger.lean", "LocalGovernance.lean",
+    }],
+    *[(path, "property_test") for path in sorted({
+        case.split("::", 1)[0] for case in RUNTIME_TRACE_CASES if case.startswith("tests/")
+    })],
 ]
 
 
@@ -824,6 +928,20 @@ def verified_invariants(root: pathlib.Path, results: list[GateResult], dirty: bo
         inv["id"] for inv in trace["invariants"]
         if inv.get("evidence_gates") and set(inv["evidence_gates"]) <= passed
     )
+
+
+def measure_lean_scope(root: pathlib.Path, results: list[GateResult], dirty: bool) -> dict[str, list[str]]:
+    passed = {result["gate_id"] for result in results if result["status"] == "passed"}
+    verified: list[str] = []
+    if not dirty:
+        if INVARIANT_LEAN_GATES <= passed:
+            verified.extend(INVARIANT_COVERAGE | POSTGRES_COVERAGE)
+        if RUNTIME_LEAN_GATES <= passed:
+            verified.extend(RUNTIME_COVERAGE)
+    return {
+        "required": sorted(read_lean_contracts(root)),
+        "verified": sorted(verified),
+    }
 
 
 def build_evidence_manifest(
@@ -867,7 +985,7 @@ def build_evidence_manifest(
         )
 
     return {
-        "schema_version": "2.0",
+        "schema_version": "2.1",
         "repository": "rioriost/edi-framework",
         "git_commit": git_commit,
         "git_tree_dirty": git_tree_dirty,
@@ -876,6 +994,7 @@ def build_evidence_manifest(
         "tool_versions": tool_versions,
         "gate_results": gate_results,
         "invariants_verified": verified_invariants(root, gate_results, git_tree_dirty),
+        "lean_scope": measure_lean_scope(root, gate_results, git_tree_dirty),
         "artifacts": artifacts,
     }
 
@@ -889,6 +1008,7 @@ def run_static_gates(root: pathlib.Path) -> int:
         ("rule5_github_actions_sha_pinning", check_rule5_github_actions_pinning),
         ("phase02_clone_disposition_and_independence", check_clone_disposition_and_independence),
         ("phase04_invariants_traceability", check_invariants_traceability),
+        ("lean_contract_traceability", check_lean_traceability),
     ]
 
     all_errors: list[str] = []

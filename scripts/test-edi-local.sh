@@ -350,3 +350,7 @@ if [[ ${rust_test_args[0]:-} == --exact ]] &&
   printf 'Expected test did not pass: %s\n' "${rust_test_args[1]}" >&2
   exit 1
 fi
+if [[ ${1:-} == --lean ]]; then
+  cargo test --locked --test lean_capacity_evidence -- \
+    --ignored --exact --show-output lean_capacity_worker_claim_scope_matches_postgres
+fi

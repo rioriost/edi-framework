@@ -155,9 +155,11 @@ pub struct RegionalDrMeasurement {
 
 impl RegionalDrMeasurement {
     pub fn meets_objectives(&self) -> bool {
-        !self.primary_region.trim().is_empty()
-            && !self.recovery_region.trim().is_empty()
-            && self.primary_region != self.recovery_region
+        let primary = self.primary_region.trim();
+        let recovery = self.recovery_region.trim();
+        !primary.is_empty()
+            && !recovery.is_empty()
+            && !primary.eq_ignore_ascii_case(recovery)
             && self.recovery_region_ga_confirmed
             && self.four_system_reconciled
             && self.source_egress_fenced
@@ -836,8 +838,10 @@ impl StagedRolloutController {
                 active_cells.extend(next_cells);
                 if active_cells.len() == self.plan.cells.len() {
                     self.stage = RolloutStage::FullProduction { active_cells };
-                } else {
+                } else if active_cells.len() > 1 {
                     self.stage = RolloutStage::ExpandedMultiCell { active_cells };
+                } else {
+                    return Err(P6RolloutError::InvalidStageTransition);
                 }
                 Ok(())
             }
@@ -1051,6 +1055,24 @@ mod tests {
 
     fn approvals_for(matrix: &TraceabilityMatrix, plan: &RolloutPlan) -> Vec<StakeholderApproval> {
         valid_approvals(&matrix.manifest_sha256(plan), 1_700_000_010_000)
+    }
+
+    #[test]
+    fn regional_dr_requires_distinct_region_identifiers() {
+        let mut matrix = populate_verified_matrix(true);
+        let plan = sample_plan(DeploymentTopologyScope::RegionalDrRequired, true);
+        let mut evidence = matrix
+            .get(ReviewRequirementId::R10RegionalDisasterRecovery)
+            .unwrap()
+            .clone();
+        evidence.regional_dr.as_mut().unwrap().recovery_region = " JAPANEAST\u{2007}".to_owned();
+        matrix.record_evidence(evidence);
+        let report = matrix.evaluate_release_readiness(&plan, &approvals_for(&matrix, &plan));
+        assert!(!report.regional_dr_covered);
+        assert_eq!(
+            report.block_reasons(),
+            [ReadinessBlockReason::RegionalDrUnverified]
+        );
     }
 
     fn assert_manifest_mismatches(
@@ -1496,6 +1518,12 @@ mod tests {
         controller
             .ingest_telemetry(&second, second.window_end_epoch_ms)
             .expect("second healthy sample");
+        let canary = controller.stage().clone();
+        assert_eq!(
+            controller.expand_cells(BTreeSet::from(["cell-je-01".to_owned()])),
+            Err(P6RolloutError::InvalidStageTransition)
+        );
+        assert_eq!(controller.stage(), &canary);
         controller
             .expand_cells(BTreeSet::from(["cell-je-02".to_owned()]))
             .expect("expand to multi-cell");

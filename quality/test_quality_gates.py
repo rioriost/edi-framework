@@ -21,6 +21,7 @@ from quality.check_quality_gates import (  # noqa: E402
     build_evidence_manifest,
     check_clone_disposition_and_independence,
     check_invariants_traceability,
+    check_lean_traceability,
     check_rule1_tautological_assertions,
     check_rule2_silent_exceptions,
     check_rule3_rust_non_test_safety,
@@ -30,11 +31,14 @@ from quality.check_quality_gates import (  # noqa: E402
     check_silent_exceptions_in_python_source,
     check_tautological_assertions_in_text,
     check_workflow_pinning_in_text,
+    measure_lean_scope,
     validate_evidence_manifest_dict,
     validate_release_evidence,
     verified_invariants,
 )
-from quality.lean_gate import AI_TEST, GRAPH_TEST, check_lean_log, proof_names  # noqa: E402
+from quality.lean_gate import (  # noqa: E402
+    AI_TEST, GRAPH_TEST, RUNTIME_TRACE_CASES, check_lean_log, execution_name, proof_names,
+)
 from quality.r12_wal_delta import summarize as summarize_wal  # noqa: E402
 from quality.run_quality_gates import duplication_report  # noqa: E402
 from quality.shared_helpers import (  # noqa: E402
@@ -58,7 +62,13 @@ Lean/Rust/SQL: 116 matched ledger transitions across four traces.
 Lean/Rust/SQL: 202 matched delivery transitions across four traces.
 Lean/Rust: 44 matched graph vectors.
 Lean/Rust: 70 matched AI vectors.
+test lean_capacity_worker_claim_scope_matches_postgres ... ok
+Lean/PostgreSQL: 4 matched capacity worker claim cohorts.
 """
+LEAN_RUNTIME_LOG = "\n".join(
+    f"test {execution_name(test)} ... ok\nLean/Rust: {count} matched {name} vectors."
+    for test, (name, count) in RUNTIME_TRACE_CASES.items()
+)
 
 
 class SharedHelpersTests(unittest.TestCase):
@@ -379,6 +389,7 @@ jobs:
             lean_logs = {
                 "lean_proofs": "\n".join(f"Lean proof verified: {name}" for name in proof_names()),
                 "postgres_trace": LEAN_TRACE_LOG,
+                "lean_runtime_trace": LEAN_RUNTIME_LOG,
             }
             for gate in sorted(RELEASE_GATES):
                 log = lean_logs.get(gate, f"executed {gate}\n").encode()
@@ -390,11 +401,17 @@ jobs:
             manifest = build_evidence_manifest(REPO_ROOT, mode="nightly", gate_results=results)
             atomic_write_json(path, manifest)
             pin = sha256_hex(path.read_bytes())
-            self.assertFalse(validate_release_evidence(directory, REPO_ROOT, pin))
+            scope = manifest["lean_scope"]
+            gaps = sorted(set(scope["required"]) - set(scope["verified"]))
+            self.assertEqual(
+                validate_release_evidence(directory, REPO_ROOT, pin),
+                [f"release evidence is missing Lean contracts: {', '.join(gaps)}"] if gaps else [],
+            )
             for gate, incomplete in (
                 ("lean_proofs", lean_logs["lean_proofs"].replace("Lean proof verified: LocalGovernance.tombstoned_denied", "")),
                 ("postgres_trace", LEAN_TRACE_LOG.replace("test governance_trace::lean_ai_trace_matches_rust ... ok", "")),
                 ("postgres_trace", LEAN_TRACE_LOG.replace("44 matched graph", "43 matched graph")),
+                ("lean_runtime_trace", LEAN_RUNTIME_LOG.replace("282 matched capacity", "281 matched capacity")),
             ):
                 with self.subTest(incomplete=gate):
                     (directory / f"{gate}.log").write_text(incomplete, encoding="utf-8")
@@ -411,6 +428,7 @@ jobs:
                 ({"mode": ["nightly"]}, "invalid mode"),
                 ({"tool_versions": {}}, "tool_versions must be a non-empty object"),
                 ({"gate_results": [r for r in results if r["gate_id"] != "mutation"]}, "missing release gates: mutation"),
+                ({"lean_scope": {"required": [], "verified": []}}, "lean_scope does not match"),
                 ({"gate_results": [
                     r | {"status": "skipped"} if r["gate_id"] == "mutation" else r for r in results
                 ]}, "did not pass: mutation"),
@@ -434,14 +452,37 @@ jobs:
 
     def test_lean_implementation_evidence_rejects_unexercised_or_repeated_traces(self) -> None:
         self.assertEqual(check_lean_log("postgres_trace", LEAN_TRACE_LOG), [])
+        self.assertEqual(check_lean_log("lean_runtime_trace", LEAN_RUNTIME_LOG), [])
         for incomplete in (
             LEAN_TRACE_LOG.replace("70 exact", "0 exact"),
             LEAN_TRACE_LOG.replace("116 matched", "115 matched"),
             LEAN_TRACE_LOG.replace("70 matched AI", "69 matched AI"),
+            LEAN_TRACE_LOG.replace("4 matched capacity worker claim", "3 matched capacity worker claim"),
             LEAN_TRACE_LOG + LEAN_TRACE_LOG,
         ):
             with self.subTest(incomplete=incomplete):
                 self.assertTrue(check_lean_log("postgres_trace", incomplete))
+
+    def test_lean_scope_counts_runtime_and_ledger_coverage_separately(self) -> None:
+        self.assertEqual(check_lean_traceability(REPO_ROOT), [])
+        results: list[GateResult] = [
+            {"gate_id": gate, "command": ["test"], "status": "passed", "summary": "exit 0", "log_sha256": "0" * 64}
+            for gate in ("lean_proofs", "lean_runtime_trace", "postgres_trace")
+        ]
+        runtime_only = measure_lean_scope(REPO_ROOT, results[:-1], dirty=False)
+        self.assertIn("capacity-qualification", runtime_only["verified"])
+        self.assertNotIn("INV-01", runtime_only["verified"])
+        self.assertNotIn("capacity-worker-claims", runtime_only["verified"])
+        scope = measure_lean_scope(REPO_ROOT, results, dirty=False)
+        self.assertIn("INV-01", scope["verified"])
+        self.assertEqual(measure_lean_scope(REPO_ROOT, results, dirty=True)["verified"], [])
+        with patch.dict("quality.check_quality_gates.RUNTIME_COVERAGE"):
+            from quality.check_quality_gates import RUNTIME_COVERAGE
+
+            del RUNTIME_COVERAGE["capacity-qualification"]
+            missing = measure_lean_scope(REPO_ROOT, results, dirty=False)
+            self.assertEqual(missing["required"], scope["required"])
+            self.assertNotIn("capacity-qualification", missing["verified"])
 
     def test_invariant_evidence_requires_every_check_and_clean_provenance(self) -> None:
         results: list[GateResult] = [

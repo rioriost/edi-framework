@@ -145,7 +145,7 @@ pub struct RecallTraceResult {
 #[derive(Debug, Clone, Default)]
 struct GraphStore {
     vertices: BTreeMap<(String, String), GraphVertex>,
-    edges: Vec<GraphEdge>,
+    edges: Vec<(String, GraphEdge)>,
     applied_event_ids: BTreeSet<String>,
     contiguous_watermark_seq: BTreeMap<(String, String), u64>,
     watermark_committed_at_ms: BTreeMap<(String, String), u64>,
@@ -154,10 +154,13 @@ struct GraphStore {
 
 impl GraphStore {
     fn digest(&self) -> String {
-        let serialized =
-            serde_json::to_vec(&(&self.vertices, &self.edges, &self.contiguous_watermark_seq))
-                .unwrap_or_default();
-        raw::digest(&serialized)
+        let snapshot = serde_json::json!([
+            self.vertices.values().collect::<Vec<_>>(),
+            self.edges,
+            self.contiguous_watermark_seq.iter().collect::<Vec<_>>(),
+            self.watermark_committed_at_ms.iter().collect::<Vec<_>>(),
+        ]);
+        raw::digest(snapshot.to_string().as_bytes())
     }
 }
 
@@ -308,27 +311,31 @@ impl SupplyChainGraphEngine {
         );
 
         if event.tombstone {
-            store.edges.retain(|e| {
+            store.edges.retain(|(source, e)| {
                 !(e.tenant == tenant_key
-                    && (e.from_id == event.canonical_vertex_id
+                    && (*source == event.canonical_vertex_id
+                        || e.from_id == event.canonical_vertex_id
                         || e.to_id == event.canonical_vertex_id))
             });
         } else {
             for spec in event.edges {
-                store.edges.push(GraphEdge {
-                    tenant: tenant_key.clone(),
-                    from_id: spec.from_id,
-                    to_id: spec.to_id,
-                    kind: spec.kind,
-                    entity_version: event.entity_version,
-                    source_event_id: event.event_id.clone(),
-                    source_document_id: event.source_document_id.clone(),
-                    observed_at_ms: event.committed_at_ms,
-                    valid_from_ms: spec.valid_from_ms,
-                    valid_to_ms: spec.valid_to_ms,
-                    confidence_bps: 10_000,
-                    assertion_status: AssertionStatus::AuthoritativeFact,
-                });
+                store.edges.push((
+                    event.canonical_vertex_id.clone(),
+                    GraphEdge {
+                        tenant: tenant_key.clone(),
+                        from_id: spec.from_id,
+                        to_id: spec.to_id,
+                        kind: spec.kind,
+                        entity_version: event.entity_version,
+                        source_event_id: event.event_id.clone(),
+                        source_document_id: event.source_document_id.clone(),
+                        observed_at_ms: event.committed_at_ms,
+                        valid_from_ms: spec.valid_from_ms,
+                        valid_to_ms: spec.valid_to_ms,
+                        confidence_bps: 10_000,
+                        assertion_status: AssertionStatus::AuthoritativeFact,
+                    },
+                ));
             }
         }
 
@@ -446,7 +453,7 @@ impl SupplyChainGraphEngine {
         for _depth in 0..max_depth {
             let mut next_frontier = Vec::new();
             for (_cur_tenant, cur_id) in &frontier {
-                for edge in &self.active.edges {
+                for (source, edge) in &self.active.edges {
                     let neighbor_id = if &edge.from_id == cur_id {
                         Some(&edge.to_id)
                     } else if &edge.to_id == cur_id {
@@ -457,17 +464,10 @@ impl SupplyChainGraphEngine {
                     let Some(neighbor_id) = neighbor_id else {
                         continue;
                     };
-                    // Both the edge's owning tenant vertex and the neighbor vertex must be authorized BEFORE expansion.
                     let Some(edge_owner_vertex) = self
                         .active
                         .vertices
-                        .get(&(edge.tenant.clone(), cur_id.clone()))
-                        .or_else(|| {
-                            self.active
-                                .vertices
-                                .values()
-                                .find(|v| &v.canonical_id == cur_id)
-                        })
+                        .get(&(edge.tenant.clone(), source.clone()))
                     else {
                         continue;
                     };

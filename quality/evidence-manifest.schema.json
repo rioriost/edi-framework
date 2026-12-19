@@ -15,12 +15,13 @@
     "tool_versions",
     "gate_results",
     "invariants_verified",
+    "lean_scope",
     "artifacts"
   ],
   "properties": {
     "schema_version": {
       "type": "string",
-      "const": "2.0"
+      "const": "2.1"
     },
     "repository": {
       "type": "string",
@@ -89,6 +90,16 @@
       "items": {
         "type": "string",
         "pattern": "^INV-0[1-8]$"
+      }
+    },
+    "lean_scope": {
+      "type": "object",
+      "description": "Contract families counted against the checked-in Lean scope, not code paths.",
+      "additionalProperties": false,
+      "required": ["required", "verified"],
+      "properties": {
+        "required": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+        "verified": {"type": "array", "uniqueItems": true, "items": {"type": "string"}}
       }
     },
     "artifacts": {
