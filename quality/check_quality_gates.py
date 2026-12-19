@@ -27,6 +27,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from quality.lean_gate import LEAN_GATES, PROOFS, TRACE_LINKS, check_lean_log  # noqa: E402
 from quality.shared_helpers import (  # noqa: E402
     loads_strict_json,
     require_non_empty_str,
@@ -511,12 +512,14 @@ def validate_release_evidence(
         if result["status"] != "passed":
             errors.append(f"release gate did not pass: {gate_id} ({result['status']})")
         try:
-            log_sha256 = sha256_hex((evidence_dir / f"{gate_id}.log").read_bytes())
+            log = (evidence_dir / f"{gate_id}.log").read_bytes()
         except OSError as exc:
             errors.append(f"could not read release gate log {gate_id}: {exc}")
         else:
-            if log_sha256 != result["log_sha256"]:
+            if sha256_hex(log) != result["log_sha256"]:
                 errors.append(f"release gate log SHA-256 mismatch: {gate_id}")
+            elif gate_id in LEAN_GATES and result["status"] == "passed":
+                errors.extend(check_lean_log(gate_id, log.decode(encoding="utf-8", errors="replace")))
     return errors
 
 
@@ -687,6 +690,15 @@ def check_invariants_traceability(root: pathlib.Path) -> list[str]:
                 rf"\bfn\s+{re.escape(function)}\s*\(", test_path.read_text(encoding="utf-8")
             ):
                 errors.append(f"{inv_id}: cannot locate test `{case}`")
+        for rel_path in inv.get("formal_specs", []):
+            if not rel_path.endswith(".lean"):
+                continue
+            if rel_path not in TRACE_LINKS or pathlib.Path(rel_path).name not in PROOFS:
+                errors.append(f"{inv_id}: Lean spec `{rel_path}` is not checked by the release gate")
+            elif not TRACE_LINKS[rel_path].intersection(cases):
+                errors.append(f"{inv_id}: Lean spec `{rel_path}` is missing a linked implementation test")
+            if not LEAN_GATES <= set(groups):
+                errors.append(f"{inv_id}: Lean specs require both proof and implementation trace gates")
 
     expected_inv = {f"INV-0{i}" for i in range(1, 9)}
     if seen_inv != expected_inv:
@@ -723,6 +735,7 @@ TRACKED_EVIDENCE_ARTIFACTS: list[tuple[str, str]] = [
     ("Cargo.toml", "product_source"),
     ("Cargo.lock", "product_source"),
     ("fuzz/Cargo.lock", "quality_policy"),
+    ("spec/lean/lean-toolchain", "formal_spec"),
     ("spec/lean/LocalOrder.lean", "formal_spec"),
     ("spec/lean/LocalLedger.lean", "formal_spec"),
     ("spec/tla/LocalEdi.tla", "formal_spec"),
@@ -749,6 +762,8 @@ TRACKED_EVIDENCE_ARTIFACTS: list[tuple[str, str]] = [
     ("tests/p4_p5_acceptance.rs", "property_test"),
     ("tests/release_readiness_cli.rs", "property_test"),
     ("tests/local_edi/as2_mdn.rs", "property_test"),
+    ("tests/local_edi.rs", "property_test"),
+    ("tests/local_edi/ledger_trace.rs", "property_test"),
     ("tests/local_edi/capacity.rs", "property_test"),
     ("tests/local_edi/https.rs", "property_test"),
     ("exercises/p3-pitr/tests.rs", "property_test"),
@@ -756,11 +771,13 @@ TRACKED_EVIDENCE_ARTIFACTS: list[tuple[str, str]] = [
     ("tests/property/mod.rs", "property_test"),
     ("scripts/test-edi-local.sh", "property_test"),
     ("quality/check_quality_gates.py", "quality_policy"),
+    ("quality/lean_gate.py", "quality_policy"),
     ("quality/run_quality_gates.py", "quality_policy"),
     ("quality/clone-disposition.json", "quality_policy"),
     ("quality/invariants-traceability.json", "quality_policy"),
     ("quality/evidence-manifest.schema.json", "quality_policy"),
     ("db/migrations/_0001_edi_schema.sql", "sql_migration"),
+    ("db/migrations/0001_local_edi.sql", "sql_migration"),
     ("db/migrations/0002_r12_ready_inbox.sql", "sql_migration"),
 ]
 

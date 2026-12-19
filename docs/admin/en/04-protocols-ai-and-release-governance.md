@@ -212,6 +212,14 @@ Pass the candidate's actual activation time for the canary cell to `start_canary
 
 ## 4.4 Production Go-Live Checklist for Administrators
 
+### Lean proof and implementation gate
+
+The pinned Lean toolchain checks the required theorem statements for exact order totals, duplicate receipts, foreign consumption, outbox visibility before apply, stale fences, and unknown-outcome resend suppression. The kernel check rejects incomplete proofs and any axiom dependency in the required theorems.
+
+Nightly release evidence must also show that each named conformance test ran against the actual Rust implementation and a disposable PostgreSQL 17 database created with the repository migrations. It requires at least 111 order vectors with both persisted acceptances and rejections, 116 ledger transitions and 202 delivery transitions. A successful command with missing, too small, skipped or duplicated evidence is rejected both when running the quality gates and when verifying the saved release evidence. Keep the Lean model and the implementation tests aligned when these behaviors change.
+
+The theorems prove properties of the models. The executed cases compare those models against the implementation; they are not exhaustive formal verification of Rust, SQL, or Azure. Other invariants and live requirements retain their own gates. A framework prerelease must use evidence from a revision with these gates; earlier evidence cannot qualify a change to the proof or test policy.
+
 ### Framework prerelease
 
 A prerelease distributes the P0–P6 reference source, IaC examples, and verification instructions for evaluation. The [local quickstart](../../../README.md#quickstart-full-local-verification-suite) uses disposable PostgreSQL 17 and synthetic data; it does not need Azure or a Disk Encryption Set (DES).

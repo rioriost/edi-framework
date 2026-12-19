@@ -227,6 +227,29 @@ def step (ledger : Ledger) : Command → Result × Ledger
     transitionDelivery ledger tenant message .sending .unknown .interrupted .noInterruption
   | .ack tenant message owner kind accepted => acknowledge ledger tenant message owner kind accepted
 
+theorem duplicate_receive_preserves_state (ledger : Ledger) (tenant : Tenant) (message : Message)
+    (receipt : Receipt) (found : ledger.get tenant message = some receipt) :
+    step ledger (.receive tenant message receipt.tag) = (.duplicate, ledger) := by
+  change receive ledger tenant message receipt.tag = (.duplicate, ledger)
+  rw [receive, found]
+  dsimp only
+  exact if_pos rfl
+
+theorem foreign_consume_preserves_state (ledger : Ledger) (tenant source : Tenant)
+    (message : Message) (foreign : tenant ≠ source) :
+    step ledger (.consume tenant message source) = (.wrongTenant, ledger) := by
+  change consume ledger tenant message source = (.wrongTenant, ledger)
+  rw [consume, if_pos foreign]
+
+theorem offer_requires_applied (ledger : Ledger) (tenant : Tenant) (message : Message)
+    (unapplied : isApplied (ledger.get tenant message) = false) :
+    step ledger (.offer tenant message) = (.noEvent, ledger) := by
+  change offer ledger tenant message = (.noEvent, ledger)
+  unfold offer committedReceipt
+  dsimp only
+  rw [unapplied]
+  rfl
+
 theorem stale_apply_preserves_state (ledger : Ledger) (tenant : Tenant) (message : Message)
     (fence : Nat) (stale : (step ledger (.applyClaim tenant message fence)).1 = .stale) :
     (step ledger (.applyClaim tenant message fence)).2 = ledger := by

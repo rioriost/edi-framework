@@ -5,29 +5,29 @@
     {
       "id": "INV-01",
       "title": "Tenant authorization",
-      "formal_specs": ["spec/tla/LocalEdi.tla"],
+      "formal_specs": ["spec/lean/LocalLedger.lean", "spec/tla/LocalEdi.tla"],
       "rust_implementations": ["src/tenancy.rs", "src/pipeline.rs", "src/p5_graph_ai.rs", "src/bin/edi_local_gateway/as2.rs"],
-      "test_cases": ["tests/local_edi.rs::two_tenants_share_keys_without_sharing_effects_or_acknowledgments", "tests/local_edi/https.rs::verified_https_as2_signs_only_committed_receipts_for_the_configured_partner"],
+      "test_cases": ["tests/local_edi.rs::two_tenants_share_keys_without_sharing_effects_or_acknowledgments", "tests/local_edi/https.rs::verified_https_as2_signs_only_committed_receipts_for_the_configured_partner", "tests/local_edi/ledger_trace.rs::lean_delivery_trace_matches_postgres"],
       "sql_and_verifiers": ["db/migrations/_0001_edi_schema.sql"],
-      "evidence_gates": ["postgres_trace", "postgres_tenancy", "tlc_safety"]
+      "evidence_gates": ["lean_proofs", "postgres_trace", "postgres_tenancy", "tlc_safety"]
     },
     {
       "id": "INV-02",
       "title": "At most one business effect per logical message and business key",
       "formal_specs": ["spec/lean/LocalLedger.lean", "spec/tla/LocalEdi.tla"],
       "rust_implementations": ["src/pipeline.rs"],
-      "test_cases": ["tests/local_edi.rs::concurrent_workers_commit_one_order_and_authorize_one_send", "tests/local_edi.rs::durable_receipt_is_deduplicated_and_conflicting_bytes_are_quarantined"],
+      "test_cases": ["tests/local_edi.rs::concurrent_workers_commit_one_order_and_authorize_one_send", "tests/local_edi.rs::durable_receipt_is_deduplicated_and_conflicting_bytes_are_quarantined", "tests/local_edi/ledger_trace.rs::lean_ledger_trace_matches_postgres"],
       "sql_and_verifiers": ["db/migrations/_0001_edi_schema.sql"],
-      "evidence_gates": ["postgres_trace", "tlc_safety"]
+      "evidence_gates": ["lean_proofs", "postgres_trace", "tlc_safety"]
     },
     {
       "id": "INV-03",
       "title": "Atomic business effect, outbox and audit",
       "formal_specs": ["spec/lean/LocalLedger.lean", "spec/tla/LocalEdi.tla"],
       "rust_implementations": ["src/pipeline.rs"],
-      "test_cases": ["tests/local_edi.rs::apply_rolls_back_atomically_and_a_replaced_claim_cannot_commit", "tests/local_edi/recovery.rs::sigkill_before_and_after_business_commit_is_recoverable"],
+      "test_cases": ["tests/local_edi.rs::apply_rolls_back_atomically_and_a_replaced_claim_cannot_commit", "tests/local_edi/recovery.rs::sigkill_before_and_after_business_commit_is_recoverable", "tests/local_edi/ledger_trace.rs::lean_delivery_trace_matches_postgres"],
       "sql_and_verifiers": ["db/migrations/_0001_edi_schema.sql"],
-      "evidence_gates": ["postgres_trace", "tlc_safety"]
+      "evidence_gates": ["lean_proofs", "postgres_trace", "tlc_safety"]
     },
     {
       "id": "INV-04",

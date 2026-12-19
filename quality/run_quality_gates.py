@@ -20,6 +20,7 @@ from quality.check_quality_gates import (
     evidence_checkout,
     validate_evidence_manifest_dict,
 )
+from quality.lean_gate import LEAN_GATES, check_lean_log
 from quality.shared_helpers import atomic_write_json, loads_strict_json, sha256_hex
 
 FUZZ_NIGHTLY = "nightly-2026-05-01"
@@ -150,6 +151,10 @@ def run(mode: str, output: Path, base: str) -> int:
                 elif gate_id == "duplication" and code == 0:
                     passed, summary = duplication_report(root, base, output / "jscpd/jscpd-report.json")
                     status = "passed" if passed else "failed"
+                elif gate_id in LEAN_GATES and code == 0:
+                    errors = check_lean_log(gate_id, log.read_text(encoding="utf-8"))
+                    status = "failed" if errors else "passed"
+                    summary = "; ".join(errors) if errors else "required Lean evidence complete"
                 elif code == 0:
                     status = "passed"
             except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
@@ -188,9 +193,15 @@ def run(mode: str, output: Path, base: str) -> int:
                 "-max_len=20481", f"-artifact_prefix={corpus}/",
             ], environment=fuzz_env)
 
-    check("lean_proofs", [
-        "bash", "-euc", "lean --version && lean LocalOrder.lean && lean LocalLedger.lean",
-    ], cwd=root / "spec/lean")
+    lean_env = os.environ.copy()
+    if "LEAN_BIN" not in lean_env and shutil.which("elan"):
+        lean = subprocess.run(
+            ["elan", "which", "lean"], cwd=root / "spec/lean", check=False,
+            text=True, capture_output=True,
+        )
+        if lean.returncode == 0:
+            lean_env["LEAN_BIN"] = lean.stdout.strip()
+    check("lean_proofs", [*python, "-m", "quality.lean_gate"], environment=lean_env)
 
     if mode == "nightly":
         check("supply_chain", ["cargo", "deny", "--locked", "check"])
@@ -203,15 +214,7 @@ def run(mode: str, output: Path, base: str) -> int:
                            "--file", "src/p4_protocol.rs", "--re", MUTATION_TARGET,
                            "--jobs", "2", "--output", str(output)], environment=mutation_env)
 
-        env = os.environ.copy()
-        if "LEAN_BIN" not in env and shutil.which("elan"):
-            lean = subprocess.run(
-                ["elan", "which", "lean"], cwd=root / "spec/lean", check=False,
-                text=True, capture_output=True,
-            )
-            if lean.returncode == 0:
-                env["LEAN_BIN"] = lean.stdout.strip()
-        check("postgres_trace", ["bash", "scripts/test-edi-local.sh", "--lean"], environment=env)
+        check("postgres_trace", ["bash", "scripts/test-edi-local.sh", "--lean"], environment=lean_env)
         check("postgres_recovery", ["bash", "scripts/test-edi-local.sh", "--p3-recovery"])
         check("postgres_tenancy", ["bash", "scripts/test-edi-local.sh", "--tenancy-contract"])
 

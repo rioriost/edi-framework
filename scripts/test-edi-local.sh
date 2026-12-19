@@ -23,6 +23,7 @@ case $#:${1:-} in
     export LEAN_BIN=${LEAN_BIN:-lean}
     cargo_args=(--features partner-https)
     rust_test_args=(
+      --show-output
       --skip restored_ledger_suppresses_restarts_and_exposes_late_confirmation
       --skip synthetic_delivery_correlates_ack_and_never_resends_on_lost_response
     )

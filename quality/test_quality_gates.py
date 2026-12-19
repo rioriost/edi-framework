@@ -33,6 +33,7 @@ from quality.check_quality_gates import (  # noqa: E402
     validate_release_evidence,
     verified_invariants,
 )
+from quality.lean_gate import check_lean_log, proof_names  # noqa: E402
 from quality.r12_wal_delta import summarize as summarize_wal  # noqa: E402
 from quality.run_quality_gates import duplication_report  # noqa: E402
 from quality.shared_helpers import (  # noqa: E402
@@ -45,6 +46,14 @@ from quality.shared_helpers import (  # noqa: E402
     utc_now,
 )
 from quality.sort_r12_logs import sort_logs  # noqa: E402
+
+LEAN_TRACE_LOG = """test lean_oracle_matches_rust_and_postgres ... ok
+test ledger_trace::lean_ledger_trace_matches_postgres ... ok
+test ledger_trace::lean_delivery_trace_matches_postgres ... ok
+Lean/Rust/SQL: 72 exact persisted totals; 39 rejected vectors.
+Lean/Rust/SQL: 116 matched ledger transitions across four traces.
+Lean/Rust/SQL: 202 matched delivery transitions across four traces.
+"""
 
 
 class SharedHelpersTests(unittest.TestCase):
@@ -362,8 +371,12 @@ jobs:
             directory = pathlib.Path(tmp)
             path = directory / "manifest.json"
             results: list[GateResult] = []
+            lean_logs = {
+                "lean_proofs": "\n".join(f"Lean proof verified: {name}" for name in proof_names()),
+                "postgres_trace": LEAN_TRACE_LOG,
+            }
             for gate in sorted(RELEASE_GATES):
-                log = f"executed {gate}\n".encode()
+                log = lean_logs.get(gate, f"executed {gate}\n").encode()
                 (directory / f"{gate}.log").write_bytes(log)
                 results.append({
                     "gate_id": gate, "command": ["test"], "status": "passed",
@@ -373,6 +386,20 @@ jobs:
             atomic_write_json(path, manifest)
             pin = sha256_hex(path.read_bytes())
             self.assertFalse(validate_release_evidence(directory, REPO_ROOT, pin))
+            for gate, incomplete in (
+                ("lean_proofs", "\n".join(lean_logs["lean_proofs"].splitlines()[1:])),
+                ("postgres_trace", LEAN_TRACE_LOG.replace("test ledger_trace::lean_delivery_trace_matches_postgres ... ok", "")),
+            ):
+                with self.subTest(incomplete=gate):
+                    (directory / f"{gate}.log").write_text(incomplete, encoding="utf-8")
+                    modified = [
+                        r | {"log_sha256": sha256_hex(incomplete)} if r["gate_id"] == gate else r
+                        for r in results
+                    ]
+                    atomic_write_json(path, manifest | {"gate_results": modified})
+                    errors = validate_release_evidence(directory, REPO_ROOT, sha256_hex(path.read_bytes()))
+                    self.assertTrue(any("missing or repeated" in error for error in errors), errors)
+                    (directory / f"{gate}.log").write_text(lean_logs[gate], encoding="utf-8")
             for changed, error in (
                 ({"mode": "pr"}, "requires nightly"),
                 ({"mode": ["nightly"]}, "invalid mode"),
@@ -398,6 +425,16 @@ jobs:
             errors = validate_release_evidence(directory, REPO_ROOT, pin)
             self.assertTrue(any("could not read release gate log fmt" in message for message in errors), errors)
             self.assertIn("release gate log SHA-256 mismatch: mutation", errors)
+
+    def test_lean_implementation_evidence_rejects_unexercised_or_repeated_traces(self) -> None:
+        self.assertEqual(check_lean_log("postgres_trace", LEAN_TRACE_LOG), [])
+        for incomplete in (
+            LEAN_TRACE_LOG.replace("72 exact", "0 exact"),
+            LEAN_TRACE_LOG.replace("116 matched", "115 matched"),
+            LEAN_TRACE_LOG + LEAN_TRACE_LOG,
+        ):
+            with self.subTest(incomplete=incomplete):
+                self.assertTrue(check_lean_log("postgres_trace", incomplete))
 
     def test_invariant_evidence_requires_every_check_and_clean_provenance(self) -> None:
         results: list[GateResult] = [
