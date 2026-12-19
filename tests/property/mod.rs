@@ -886,7 +886,13 @@ fn mutation_guard_p6_readiness_and_canary_auto_rollback() {
             regional_dr: None,
         });
     }
-    let manifest_sha = matrix.manifest_sha256();
+    let candidate = SignedArtifactBundle {
+        image_digest: format!("sha256:{}", "a".repeat(64)),
+        sbom_spdx_sha256: "b".repeat(64),
+        slsa_provenance_sha256: "c".repeat(64),
+    };
+    let topology = DeploymentTopologyScope::SingleRegionPrimary;
+    let manifest_sha = matrix.manifest_sha256(topology, true, &candidate);
     let approvals = vec![
         StakeholderApproval {
             role: StakeholderRole::Business,
@@ -919,19 +925,10 @@ fn mutation_guard_p6_readiness_and_canary_auto_rollback() {
             approved_recovery_and_dr_scope: true,
         },
     ];
-    let report = matrix.evaluate_release_readiness(
-        DeploymentTopologyScope::SingleRegionPrimary,
-        true,
-        &approvals,
-    );
+    let report = matrix.evaluate_release_readiness(topology, true, &candidate, &approvals);
     assert!(report.is_ready());
 
     // Canary rollout auto-rolls back immediately on any duplicate_business_effects > 0
-    let candidate = SignedArtifactBundle {
-        image_digest: format!("sha256:{}", "a".repeat(64)),
-        sbom_spdx_sha256: "b".repeat(64),
-        slsa_provenance_sha256: "c".repeat(64),
-    };
     let rollback = SignedArtifactBundle {
         image_digest: format!("sha256:{}", "d".repeat(64)),
         sbom_spdx_sha256: "e".repeat(64),

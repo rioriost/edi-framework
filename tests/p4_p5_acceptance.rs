@@ -315,46 +315,39 @@ fn p4_and_p5_end_to_end_pipeline_verifies_invariants_inv01_through_inv07() {
         });
     }
 
-    let manifest_sha256 = matrix.manifest_sha256();
-    let approvals = vec![
-        StakeholderApproval {
-            role: StakeholderRole::Business,
-            approver_principal_id: "00000000-0000-0000-0000-000000000101".into(),
+    let candidate_bundle = SignedArtifactBundle {
+        image_digest: format!("sha256:{}", "1a".repeat(32)),
+        sbom_spdx_sha256: "2b".repeat(32),
+        slsa_provenance_sha256: "3c".repeat(32),
+    };
+    let evaluate_scope = |topology| {
+        let manifest_sha256 = matrix.manifest_sha256(topology, true, &candidate_bundle);
+        let approvals = [
+            (
+                StakeholderRole::Business,
+                "00000000-0000-0000-0000-000000000101",
+            ),
+            (
+                StakeholderRole::Security,
+                "00000000-0000-0000-0000-000000000202",
+            ),
+            (StakeholderRole::Sre, "00000000-0000-0000-0000-000000000303"),
+        ]
+        .map(|(role, principal)| StakeholderApproval {
+            role,
+            approver_principal_id: principal.into(),
             manifest_sha256: manifest_sha256.clone(),
             approved_at_epoch_ms: 1_700_000_050_000,
             approved_contract_and_cost: true,
             approved_slo_and_error_budget: true,
             approved_audit_and_worm_retention: true,
             approved_recovery_and_dr_scope: true,
-        },
-        StakeholderApproval {
-            role: StakeholderRole::Security,
-            approver_principal_id: "00000000-0000-0000-0000-000000000202".into(),
-            manifest_sha256: manifest_sha256.clone(),
-            approved_at_epoch_ms: 1_700_000_050_000,
-            approved_contract_and_cost: true,
-            approved_slo_and_error_budget: true,
-            approved_audit_and_worm_retention: true,
-            approved_recovery_and_dr_scope: true,
-        },
-        StakeholderApproval {
-            role: StakeholderRole::Sre,
-            approver_principal_id: "00000000-0000-0000-0000-000000000303".into(),
-            manifest_sha256: manifest_sha256.clone(),
-            approved_at_epoch_ms: 1_700_000_050_000,
-            approved_contract_and_cost: true,
-            approved_slo_and_error_budget: true,
-            approved_audit_and_worm_retention: true,
-            approved_recovery_and_dr_scope: true,
-        },
-    ];
+        });
+        matrix.evaluate_release_readiness(topology, true, &candidate_bundle, &approvals)
+    };
 
     // Regional DR required scope is blocked while Japan West GA / R10 is pending
-    let dr_report = matrix.evaluate_release_readiness(
-        DeploymentTopologyScope::RegionalDrRequired,
-        true,
-        &approvals,
-    );
+    let dr_report = evaluate_scope(DeploymentTopologyScope::RegionalDrRequired);
     assert!(!dr_report.is_ready());
     assert!(
         dr_report
@@ -363,25 +356,12 @@ fn p4_and_p5_end_to_end_pipeline_verifies_invariants_inv01_through_inv07() {
     );
 
     // Single-region primary scope (region-agnostic: US/EU/UK/APAC) and Japan East alias are ready with all P0/P1 core & P5 requirements verified
-    let primary_report = matrix.evaluate_release_readiness(
-        DeploymentTopologyScope::SingleRegionPrimary,
-        true,
-        &approvals,
-    );
+    let primary_report = evaluate_scope(DeploymentTopologyScope::SingleRegionPrimary);
     assert!(primary_report.is_ready());
 
-    let je_report = matrix.evaluate_release_readiness(
-        DeploymentTopologyScope::SingleRegionJapanEast,
-        true,
-        &approvals,
-    );
+    let je_report = evaluate_scope(DeploymentTopologyScope::SingleRegionJapanEast);
     assert!(je_report.is_ready());
 
-    let candidate_bundle = SignedArtifactBundle {
-        image_digest: format!("sha256:{}", "1a".repeat(32)),
-        sbom_spdx_sha256: "2b".repeat(32),
-        slsa_provenance_sha256: "3c".repeat(32),
-    };
     let rollback_bundle = SignedArtifactBundle {
         image_digest: format!("sha256:{}", "0f".repeat(32)),
         sbom_spdx_sha256: "0e".repeat(32),

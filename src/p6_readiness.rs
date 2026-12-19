@@ -222,6 +222,7 @@ pub enum ReadinessBlockReason {
     },
     InvalidEvidenceDigest(ReviewRequirementId),
     RegionalDrUnverified,
+    InvalidCandidateBundle,
     MissingStakeholderApproval(StakeholderRole),
     ApprovalManifestMismatch {
         role: StakeholderRole,
@@ -241,6 +242,7 @@ pub enum ReadinessBlockReason {
 pub struct ReleaseReadinessReport {
     pub topology_scope: DeploymentTopologyScope,
     pub p5_graph_ai_enabled: bool,
+    pub candidate_bundle: SignedArtifactBundle,
     pub manifest_sha256: String,
     pub latest_evidence_epoch_ms: u64,
     pub regional_dr_covered: bool,
@@ -272,28 +274,55 @@ impl TraceabilityMatrix {
         self.evidence.get(&id)
     }
 
-    pub fn manifest_sha256(&self) -> String {
+    pub fn manifest_sha256(
+        &self,
+        topology_scope: DeploymentTopologyScope,
+        p5_graph_ai_enabled: bool,
+        candidate_bundle: &SignedArtifactBundle,
+    ) -> String {
         let mut hasher = Sha256::new();
+        // Versioned binary framing keeps arbitrary evidence strings and raw f64 bits unambiguous.
+        hasher.update(b"edi-local:p6-readiness:v2\0");
+        let topology = match topology_scope {
+            DeploymentTopologyScope::SingleRegionPrimary => 0,
+            DeploymentTopologyScope::SingleRegionJapanEast => 1,
+            DeploymentTopologyScope::RegionalDrRequired => 2,
+        };
+        hasher.update([topology, u8::from(p5_graph_ai_enabled)]);
+        hash_manifest_string(&mut hasher, &candidate_bundle.image_digest);
+        hash_manifest_string(&mut hasher, &candidate_bundle.sbom_spdx_sha256);
+        hash_manifest_string(&mut hasher, &candidate_bundle.slsa_provenance_sha256);
+
         for id in ReviewRequirementId::ALL {
             hasher.update(id.code().as_bytes());
-            hasher.update(b":");
-            if let Some(ev) = self.evidence.get(&id) {
-                let status_str = match ev.status {
-                    VerificationStatus::Verified => "verified",
-                    VerificationStatus::PendingExternalTarget => "pending",
-                    VerificationStatus::Failed => "failed",
-                };
-                hasher.update(status_str.as_bytes());
-                hasher.update(b":");
-                hasher.update(ev.artifact_uri.as_bytes());
-                hasher.update(b":");
-                hasher.update(ev.artifact_sha256.as_bytes());
-                hasher.update(b":");
-                hasher.update(ev.verified_at_epoch_ms.to_string().as_bytes());
-            } else {
-                hasher.update(b"missing");
-            }
-            hasher.update(b"\n");
+            let Some(ev) = self.evidence.get(&id) else {
+                hasher.update([0]);
+                continue;
+            };
+            let status = match ev.status {
+                VerificationStatus::Verified => 0,
+                VerificationStatus::PendingExternalTarget => 1,
+                VerificationStatus::Failed => 2,
+            };
+            hasher.update([1, status]);
+            hash_manifest_string(&mut hasher, &ev.artifact_uri);
+            hash_manifest_string(&mut hasher, &ev.artifact_sha256);
+            hasher.update(ev.verified_at_epoch_ms.to_be_bytes());
+
+            let Some(dr) = &ev.regional_dr else {
+                hasher.update([0]);
+                continue;
+            };
+            hasher.update([1]);
+            hash_manifest_string(&mut hasher, &dr.primary_region);
+            hash_manifest_string(&mut hasher, &dr.recovery_region);
+            hasher.update([u8::from(dr.recovery_region_ga_confirmed)]);
+            hasher.update(dr.rpo_seconds.to_bits().to_be_bytes());
+            hasher.update(dr.rto_seconds.to_bits().to_be_bytes());
+            hasher.update([
+                u8::from(dr.four_system_reconciled),
+                u8::from(dr.source_egress_fenced),
+            ]);
         }
         format!("{:x}", hasher.finalize())
     }
@@ -302,12 +331,17 @@ impl TraceabilityMatrix {
         &self,
         topology_scope: DeploymentTopologyScope,
         p5_graph_ai_enabled: bool,
+        candidate_bundle: &SignedArtifactBundle,
         approvals: &[StakeholderApproval],
     ) -> ReleaseReadinessReport {
         let mut block_reasons = Vec::new();
         let mut p2_backlog_items = Vec::new();
         let mut latest_evidence_epoch_ms = 0_u64;
         let mut regional_dr_covered = false;
+
+        if !candidate_bundle.is_valid() {
+            block_reasons.push(ReadinessBlockReason::InvalidCandidateBundle);
+        }
 
         for id in ReviewRequirementId::ALL {
             let severity = id.severity();
@@ -374,7 +408,8 @@ impl TraceabilityMatrix {
             }
         }
 
-        let manifest_sha256 = self.manifest_sha256();
+        let manifest_sha256 =
+            self.manifest_sha256(topology_scope, p5_graph_ai_enabled, candidate_bundle);
         let mut by_role: BTreeMap<StakeholderRole, &StakeholderApproval> = BTreeMap::new();
         let mut seen_principals: BTreeSet<String> = BTreeSet::new();
 
@@ -404,7 +439,7 @@ impl TraceabilityMatrix {
                             actual_sha256: approval.manifest_sha256.clone(),
                         });
                     }
-                    if approval.approved_at_epoch_ms < latest_evidence_epoch_ms {
+                    if approval.approved_at_epoch_ms <= latest_evidence_epoch_ms {
                         block_reasons.push(ReadinessBlockReason::ApprovalPredatesEvidence {
                             role,
                             approved_at_epoch_ms: approval.approved_at_epoch_ms,
@@ -418,6 +453,7 @@ impl TraceabilityMatrix {
         ReleaseReadinessReport {
             topology_scope,
             p5_graph_ai_enabled,
+            candidate_bundle: candidate_bundle.clone(),
             manifest_sha256,
             latest_evidence_epoch_ms,
             regional_dr_covered,
@@ -535,6 +571,8 @@ pub enum RolloutStage {
 pub enum P6RolloutError {
     #[error("release readiness check has unmet mandatory requirements")]
     ReadinessNotMet,
+    #[error("release readiness report is bound to a different candidate artifact bundle")]
+    CandidateBundleMismatch,
     #[error("candidate or rollback artifact bundle is invalid")]
     InvalidArtifactBundle,
     #[error("candidate image digest must differ from rollback image digest")]
@@ -601,6 +639,9 @@ impl StagedRolloutController {
     ) -> Result<(), P6RolloutError> {
         if !readiness.is_ready() {
             return Err(P6RolloutError::ReadinessNotMet);
+        }
+        if readiness.candidate_bundle != self.candidate_bundle {
+            return Err(P6RolloutError::CandidateBundleMismatch);
         }
         if !matches!(self.stage, RolloutStage::Blocked) {
             return Err(P6RolloutError::InvalidStageTransition);
@@ -744,6 +785,11 @@ impl StagedRolloutController {
     }
 }
 
+fn hash_manifest_string(hasher: &mut Sha256, value: &str) {
+    hasher.update((value.len() as u64).to_be_bytes());
+    hasher.update(value.as_bytes());
+}
+
 fn is_canonical_sha256(value: &str) -> bool {
     value.len() == 64
         && value
@@ -757,6 +803,14 @@ mod tests {
 
     fn sample_digest(byte: u8) -> String {
         format!("{:02x}", byte).repeat(32)
+    }
+
+    fn sample_bundle(image: u8, sbom: u8, provenance: u8) -> SignedArtifactBundle {
+        SignedArtifactBundle {
+            image_digest: format!("sha256:{}", sample_digest(image)),
+            sbom_spdx_sha256: sample_digest(sbom),
+            slsa_provenance_sha256: sample_digest(provenance),
+        }
     }
 
     fn populate_verified_matrix(include_r10_dr: bool) -> TraceabilityMatrix {
@@ -847,25 +901,56 @@ mod tests {
         ]
     }
 
+    fn approvals_for(
+        matrix: &TraceabilityMatrix,
+        topology: DeploymentTopologyScope,
+        p5_enabled: bool,
+        candidate: &SignedArtifactBundle,
+    ) -> Vec<StakeholderApproval> {
+        valid_approvals(
+            &matrix.manifest_sha256(topology, p5_enabled, candidate),
+            1_700_000_010_000,
+        )
+    }
+
+    fn assert_manifest_mismatches(
+        report: &ReleaseReadinessReport,
+        approvals: &[StakeholderApproval],
+    ) {
+        let expected: Vec<_> = approvals
+            .iter()
+            .map(|approval| ReadinessBlockReason::ApprovalManifestMismatch {
+                role: approval.role,
+                expected_sha256: report.manifest_sha256.clone(),
+                actual_sha256: approval.manifest_sha256.clone(),
+            })
+            .collect();
+        assert_eq!(report.block_reasons, expected);
+    }
+
     #[test]
     fn blocks_unmet_p0_p1_and_regional_dr_when_required_while_allowing_approved_single_region() {
         let matrix = populate_verified_matrix(false);
-        let manifest_sha = matrix.manifest_sha256();
-        let approvals = valid_approvals(&manifest_sha, 1_700_000_010_000);
+        let candidate = sample_bundle(0x11, 0x22, 0x33);
+        let primary = DeploymentTopologyScope::SingleRegionPrimary;
+        let japan_east = DeploymentTopologyScope::SingleRegionJapanEast;
+        let regional = DeploymentTopologyScope::RegionalDrRequired;
 
         // Single-region primary scope (region-agnostic: US/EU/UK/APAC) and Japan East alias both pass when all P0/P1 (except R10) are verified
         let primary_region_report = matrix.evaluate_release_readiness(
-            DeploymentTopologyScope::SingleRegionPrimary,
+            primary,
             true,
-            &approvals,
+            &candidate,
+            &approvals_for(&matrix, primary, true, &candidate),
         );
         assert!(primary_region_report.is_ready());
         assert!(!primary_region_report.regional_dr_covered);
 
         let single_region_report = matrix.evaluate_release_readiness(
-            DeploymentTopologyScope::SingleRegionJapanEast,
+            japan_east,
             true,
-            &approvals,
+            &candidate,
+            &approvals_for(&matrix, japan_east, true, &candidate),
         );
         assert!(single_region_report.is_ready());
         assert!(!single_region_report.regional_dr_covered);
@@ -876,9 +961,10 @@ mod tests {
 
         // Regional-DR-required scope is strictly blocked because R10 is PendingExternalTarget
         let regional_dr_report = matrix.evaluate_release_readiness(
-            DeploymentTopologyScope::RegionalDrRequired,
+            regional,
             true,
-            &approvals,
+            &candidate,
+            &approvals_for(&matrix, regional, true, &candidate),
         );
         assert!(!regional_dr_report.is_ready());
         assert!(
@@ -897,12 +983,11 @@ mod tests {
             verified_at_epoch_ms: 1_700_000_005_000,
             regional_dr: None,
         });
-        let incomplete_sha = incomplete_matrix.manifest_sha256();
-        let incomplete_approvals = valid_approvals(&incomplete_sha, 1_700_000_010_000);
         let blocked_report = incomplete_matrix.evaluate_release_readiness(
-            DeploymentTopologyScope::SingleRegionJapanEast,
+            japan_east,
             true,
-            &incomplete_approvals,
+            &candidate,
+            &approvals_for(&incomplete_matrix, japan_east, true, &candidate),
         );
         assert!(!blocked_report.is_ready());
         assert!(blocked_report.block_reasons.contains(
@@ -915,15 +1000,171 @@ mod tests {
     }
 
     #[test]
+    fn rejects_approval_replay_across_topology_and_p5_scope() {
+        let matrix = populate_verified_matrix(true);
+        let candidate = sample_bundle(0x11, 0x22, 0x33);
+        let topology = DeploymentTopologyScope::SingleRegionPrimary;
+        let approvals = approvals_for(&matrix, topology, false, &candidate);
+        assert!(
+            matrix
+                .evaluate_release_readiness(topology, false, &candidate, &approvals)
+                .is_ready()
+        );
+
+        for (changed_topology, p5_enabled) in [
+            (DeploymentTopologyScope::SingleRegionJapanEast, false),
+            (DeploymentTopologyScope::RegionalDrRequired, false),
+            (topology, true),
+        ] {
+            let report = matrix.evaluate_release_readiness(
+                changed_topology,
+                p5_enabled,
+                &candidate,
+                &approvals,
+            );
+            assert_manifest_mismatches(&report, &approvals);
+        }
+    }
+
+    #[test]
+    fn rejects_approvals_for_changed_or_missing_regional_dr_measurements() {
+        let matrix = populate_verified_matrix(true);
+        let candidate = sample_bundle(0x11, 0x22, 0x33);
+        let topology = DeploymentTopologyScope::RegionalDrRequired;
+        let r10 = matrix
+            .get(ReviewRequirementId::R10RegionalDisasterRecovery)
+            .unwrap();
+        let dr = r10.regional_dr.as_ref().unwrap();
+
+        for regional_dr in [
+            None,
+            Some(RegionalDrMeasurement {
+                primary_region: "eastus2".to_owned(),
+                ..dr.clone()
+            }),
+            Some(RegionalDrMeasurement {
+                recovery_region: "westus2".to_owned(),
+                ..dr.clone()
+            }),
+            Some(RegionalDrMeasurement {
+                recovery_region_ga_confirmed: false,
+                ..dr.clone()
+            }),
+            Some(RegionalDrMeasurement {
+                rpo_seconds: dr.rpo_seconds + 1.0,
+                ..dr.clone()
+            }),
+            Some(RegionalDrMeasurement {
+                rto_seconds: dr.rto_seconds + 1.0,
+                ..dr.clone()
+            }),
+            Some(RegionalDrMeasurement {
+                four_system_reconciled: false,
+                ..dr.clone()
+            }),
+            Some(RegionalDrMeasurement {
+                source_egress_fenced: false,
+                ..dr.clone()
+            }),
+        ] {
+            let mut prior_matrix = matrix.clone();
+            prior_matrix.record_evidence(RequirementEvidence {
+                regional_dr,
+                ..r10.clone()
+            });
+            let approvals = approvals_for(&prior_matrix, topology, true, &candidate);
+            let report = matrix.evaluate_release_readiness(topology, true, &candidate, &approvals);
+            assert!(report.regional_dr_covered);
+            assert_manifest_mismatches(&report, &approvals);
+        }
+    }
+
+    #[test]
+    fn rejects_approval_and_ready_report_replays_for_any_candidate_bundle_change() {
+        let matrix = populate_verified_matrix(true);
+        let approved_candidate = sample_bundle(0x11, 0x22, 0x33);
+        let rollback = sample_bundle(0x99, 0x88, 0x77);
+        let topology = DeploymentTopologyScope::SingleRegionPrimary;
+        let approvals = approvals_for(&matrix, topology, true, &approved_candidate);
+        let ready_report =
+            matrix.evaluate_release_readiness(topology, true, &approved_candidate, &approvals);
+        assert!(ready_report.is_ready());
+
+        for candidate in [
+            sample_bundle(0x44, 0x22, 0x33),
+            sample_bundle(0x11, 0x44, 0x33),
+            sample_bundle(0x11, 0x22, 0x44),
+        ] {
+            let report = matrix.evaluate_release_readiness(topology, true, &candidate, &approvals);
+            assert_manifest_mismatches(&report, &approvals);
+
+            let mut controller = StagedRolloutController::new(
+                BTreeSet::from(["cell-je-01".to_owned()]),
+                GuardrailThresholds::default(),
+                candidate,
+                rollback.clone(),
+            )
+            .unwrap();
+            assert_eq!(
+                controller.start_canary(&ready_report, "cell-je-01"),
+                Err(P6RolloutError::CandidateBundleMismatch)
+            );
+            assert_eq!(controller.stage(), &RolloutStage::Blocked);
+            assert_eq!(controller.active_image_digest(), rollback.image_digest);
+        }
+    }
+
+    #[test]
+    fn blocks_invalid_candidate_bundle_even_with_matching_approvals() {
+        let matrix = populate_verified_matrix(true);
+        let mut candidate = sample_bundle(0x11, 0x22, 0x33);
+        candidate.sbom_spdx_sha256 = "not-a-sha256".to_owned();
+        let topology = DeploymentTopologyScope::SingleRegionPrimary;
+        let approvals = approvals_for(&matrix, topology, true, &candidate);
+        let report = matrix.evaluate_release_readiness(topology, true, &candidate, &approvals);
+        assert_eq!(
+            report.block_reasons,
+            vec![ReadinessBlockReason::InvalidCandidateBundle]
+        );
+    }
+
+    #[test]
+    fn approvals_must_be_strictly_later_than_the_latest_verified_evidence() {
+        let matrix = populate_verified_matrix(true);
+        let candidate = sample_bundle(0x11, 0x22, 0x33);
+        let topology = DeploymentTopologyScope::RegionalDrRequired;
+        let unsigned_report = matrix.evaluate_release_readiness(topology, true, &candidate, &[]);
+        let latest = unsigned_report.latest_evidence_epoch_ms;
+        let mut approvals = valid_approvals(&unsigned_report.manifest_sha256, latest);
+        let report = matrix.evaluate_release_readiness(topology, true, &candidate, &approvals);
+        let expected: Vec<_> = approvals
+            .iter()
+            .map(|approval| ReadinessBlockReason::ApprovalPredatesEvidence {
+                role: approval.role,
+                approved_at_epoch_ms: latest,
+                latest_evidence_epoch_ms: latest,
+            })
+            .collect();
+        assert_eq!(report.block_reasons, expected);
+
+        for approval in &mut approvals {
+            approval.approved_at_epoch_ms += 1;
+        }
+        assert!(
+            matrix
+                .evaluate_release_readiness(topology, true, &candidate, &approvals)
+                .is_ready()
+        );
+    }
+
+    #[test]
     fn enforces_staged_single_cell_canary_promotion_and_auto_rollback_on_threshold_breach() {
         let matrix = populate_verified_matrix(true);
-        let manifest_sha = matrix.manifest_sha256();
-        let approvals = valid_approvals(&manifest_sha, 1_700_000_010_000);
-        let readiness = matrix.evaluate_release_readiness(
-            DeploymentTopologyScope::RegionalDrRequired,
-            true,
-            &approvals,
-        );
+        let candidate = sample_bundle(0x11, 0x22, 0x33);
+        let rollback = sample_bundle(0x99, 0x88, 0x77);
+        let topology = DeploymentTopologyScope::RegionalDrRequired;
+        let approvals = approvals_for(&matrix, topology, true, &candidate);
+        let readiness = matrix.evaluate_release_readiness(topology, true, &candidate, &approvals);
         assert!(readiness.is_ready());
         assert!(readiness.regional_dr_covered);
 
@@ -932,16 +1173,6 @@ mod tests {
             "cell-je-02".to_owned(),
             "cell-je-03".to_owned(),
         ]);
-        let candidate = SignedArtifactBundle {
-            image_digest: format!("sha256:{}", sample_digest(0x11)),
-            sbom_spdx_sha256: sample_digest(0x22),
-            slsa_provenance_sha256: sample_digest(0x33),
-        };
-        let rollback = SignedArtifactBundle {
-            image_digest: format!("sha256:{}", sample_digest(0x99)),
-            sbom_spdx_sha256: sample_digest(0x88),
-            slsa_provenance_sha256: sample_digest(0x77),
-        };
         let mut controller = StagedRolloutController::new(
             all_cells,
             GuardrailThresholds::default(),

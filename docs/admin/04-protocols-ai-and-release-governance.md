@@ -144,7 +144,7 @@ python3 -B -m quality.r12_wal_delta queue.json wal.cell-a.ndjson > wal-delta.cel
 
 差分ツールは全行の実行 ID を照合し、投入開始より前、投入窓内、投入終了と全セルの最終コミットの両方以降の標本を必須とします。writer ラベル・WAL タイムライン・起動時刻・統計リセット時刻の変化、スタンバイ、採取時刻の逆転や重複、LSN やカウンターの減少も拒否します。出力は最初と最後の標本の差分で、連続採取や writer ラベル・時計の真正性を証明するものではありません。`pg_stat_wal` の累積カウンターは DB やテナント単位ではなく writer 全体で、反映は遅れることがあります。`wal_lsn_advance_bytes` は WAL の挿入位置の進みで、アプリ単独の WAL バイト数ではありません。CPU・I/O・費用・AI クォータの実測は別途必要です。
 
-CI は `scripts/run-quality-gates.sh --pr` / `--nightly` でコマンド・結果・ログハッシュを記録します。マニフェストの `invariants_verified` はクリーンなコミットで必要ゲートがすべて通過した項目だけを列挙し、リリース可否や Azure 実測を示しません。旧マニフェストは比較用に `quality/evidence/legacy-manifest.json` に保持しています。
+CI は `scripts/run-quality-gates.sh --pr` / `--nightly` でコマンド・結果・ログハッシュを記録します。候補コミットのクリーンなチェックアウトで `python3 -B -m quality.check_quality_gates --check-release-evidence DIR MANIFEST_SHA256` を実行すると、必要な nightly ゲートの全件合格とログ・ソース成果物のハッシュを照合できます。`DIR` に `manifest.json` と全ログを置き、`MANIFEST_SHA256` には信頼できる実行元から別途取得したマニフェストのダイジェストを指定してください。`invariants_verified` は必要ゲートが通過した不変条件を列挙します。この照合は Azure 実測や本番承認を代替しません。旧マニフェストは比較用に `quality/evidence/legacy-manifest.json` に保持しています。
 
 ---
 
@@ -171,7 +171,7 @@ CI は `scripts/run-quality-gates.sh --pr` / `--nightly` でコマンド・結�
 ## 4.3 本番リリース判定・3 者承認・段階カナリア統制（P6: `src/p6_readiness.rs`）
 
 ### 1. R01–R18 トレーサビリティマトリクスと地域 DR ゲート
-- `TraceabilityMatrix::evaluate_readiness` は、基本設計 §10 に定義された全 18 項目（`R01`〜`R18`）の証跡状態を検査します。
+- `TraceabilityMatrix::evaluate_release_readiness` は、基本設計 §10 に定義された全 18 項目（`R01`〜`R18`）の証跡状態を検査します。
 - 基幹 EDI の必須項目（重大度 `P0`/`P1`）に 1 つでも未検証項目がある場合、リリースは `Blocked` となります。
 - **地域 DR（`R10`）とグローバル単一リージョン構成の扱い**:
   - 米国・欧州・英国・APAC 等の任意のプライマリリージョンで単一リージョン構成として運用する場合は `DeploymentTopologyScope::SingleRegionPrimary`（または Japan East 向けの互換エイリアス `SingleRegionJapanEast`）を指定することで、P0/P1 の全必須項目が検証済みであれば `R10` を待機扱いとして通過させます。
@@ -180,11 +180,12 @@ CI は `scripts/run-quality-gates.sh --pr` / `--nightly` でコマンド・結�
 ### 2. 事業・セキュリティ・SRE の 3 者承認（`StakeholderApproval`）
 本番展開を開始するには、以下の 3 ロールすべてによる署名付き承認が必要です。
 - **Business（事業責任者）**、**Security（セキュリティ責任者）**、**Sre（SRE 責任者）** の 3 者がそれぞれ異なる Principal ID で承認していること。
-- 全員の承認が同一の証跡マニフェスト SHA-256（`evidence_manifest_sha256`）に束縛されており、かつ最終証跡採取時刻より後に署名されていること。
+- `TraceabilityMatrix::manifest_sha256` に展開トポロジー、P5 の有効／無効、候補バンドルを渡します。候補イメージ・SBOM・来歴のダイジェストと、地域 DR の測定値を含む全証跡に束縛された同じハッシュを 3 者が承認します。承認時刻は最新の証跡採取時刻より厳密に後でなければなりません。旧形式の承認は取り直してください。
+- 判定器は承認記録の整合性を検査しますが、署名・承認者の権限・証跡の真正性は検証しません。信頼できるデプロイ側でこれらを検証し、実際の展開先と構成が承認対象に一致することを確認してください。
 
 ### 3. 1 セル限定カナリア展開と自動停止・切戻し（`StagedRolloutController`）
 リリースは全セル一括で行わず、以下の段階を踏みます。
-1. **CanarySingleCell**: 最初の 1 セルのみに署名済みコンテナ digest を配備し、最小観測期間（例: 60 分）のテレメトリを監視。
+1. **CanarySingleCell**: 判定で承認したものと同一の成果物バンドルに限って、最初の 1 セルへの展開を許可し、最小観測期間（例: 60 分）のテレメトリを監視。
 2. **ExpandedMultiCell / FullProduction**: カナリア観測期間を無違反で通過した場合のみ、段階的に対象セルを拡大。
 3. **HaltedAndRolledBack（自動停止・切戻し）**:
    - カナリアまたは展開中に ① p99 レイテンシ超過、② エラーバジェット Burn Rate 超過、③ 二重業務効果（`> 0`）、④ `UNKNOWN` 配送の無断再送（`> 0`）、⑤ 監査欠落（`> 0`）、⑥ セル移行フェンス違反（`> 0`）のいずれかが検知された場合、即座にロールアウトを停止し、直前の既知の正常な署名済み digest（`previous_signed_digest`）へ自動ロールバックします。

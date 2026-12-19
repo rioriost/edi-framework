@@ -43,6 +43,11 @@ TRACE_GATES = {
     "rust_tests", "lean_proofs", "postgres_trace", "postgres_recovery", "postgres_tenancy",
     "tlc_safety", "tlc_liveness", "tlc_no_settlement",
 }
+RELEASE_GATES = TRACE_GATES | {
+    "fmt", "clippy", "static", "quality_tests", "ruff", "duplication",
+    "fuzz_dependencies", "fuzz_edifact_orders", "fuzz_x12_850", "supply_chain",
+    "typecheck", "rust_no_default_features", "mutation",
+}
 
 
 class GateResult(TypedDict):
@@ -393,8 +398,13 @@ def validate_evidence_manifest_dict(manifest: dict[str, Any], root: pathlib.Path
         manifest["generated_at"]
     ):
         errors.append(f"invalid UTC timestamp generated_at: {manifest['generated_at']!r}")
-    if manifest["mode"] not in {"pr", "nightly"}:
+    if manifest["mode"] not in ("pr", "nightly"):
         errors.append(f"invalid mode: {manifest['mode']!r}")
+    versions = manifest["tool_versions"]
+    if not isinstance(versions, dict) or not versions or not all(
+        isinstance(version, str) and version.strip() for version in versions.values()
+    ):
+        errors.append("tool_versions must be a non-empty object of version strings")
 
     results = manifest["gate_results"]
     if not isinstance(results, list):
@@ -405,11 +415,14 @@ def validate_evidence_manifest_dict(manifest: dict[str, Any], root: pathlib.Path
             if (
                 not isinstance(result, dict)
                 or set(result) != {"gate_id", "command", "status", "summary", "log_sha256"}
-                or result.get("status") not in {"passed", "failed", "skipped"}
+                or result["status"] not in ("passed", "failed", "skipped")
                 or not isinstance(result.get("gate_id"), str)
+                or not result["gate_id"].strip()
                 or not isinstance(result.get("command"), list)
                 or not result["command"]
                 or not all(isinstance(arg, str) for arg in result["command"])
+                or not isinstance(result["summary"], str)
+                or not result["summary"].strip()
                 or not SHA64_RE.fullmatch(str(result.get("log_sha256")))
                 or result["gate_id"] in ids
             ):
@@ -465,6 +478,45 @@ def validate_evidence_manifest_dict(manifest: dict[str, Any], root: pathlib.Path
                 )
         if missing_artifacts := set(tracked) - seen:
             errors.append(f"manifest is missing required artifacts: {', '.join(sorted(missing_artifacts))}")
+    return errors
+
+
+def validate_release_evidence(
+    evidence_dir: pathlib.Path, root: pathlib.Path, manifest_sha256: str,
+) -> list[str]:
+    if not SHA64_RE.fullmatch(manifest_sha256):
+        return ["expected a pinned lowercase SHA-256 of manifest.json"]
+    try:
+        raw = (evidence_dir / "manifest.json").read_bytes()
+        if sha256_hex(raw) != manifest_sha256:
+            return ["manifest.json SHA-256 does not match the release pin"]
+        manifest = loads_strict_json(raw)
+    except (OSError, ValueError) as exc:
+        return [f"could not read release evidence manifest: {exc}"]
+    if not isinstance(manifest, dict):
+        return ["release evidence manifest must be a JSON object"]
+    if errors := validate_evidence_manifest_dict(manifest, root):
+        return errors
+    if manifest["mode"] != "nightly" or manifest["git_tree_dirty"]:
+        return ["release evidence requires nightly mode on a clean checkout"]
+
+    gates = {result["gate_id"]: result for result in manifest["gate_results"]}
+    missing, unexpected = RELEASE_GATES - gates.keys(), gates.keys() - RELEASE_GATES
+    if missing:
+        errors.append(f"missing release gates: {', '.join(sorted(missing))}")
+    if unexpected:
+        errors.append(f"unexpected release gates: {', '.join(sorted(unexpected))}")
+    for gate_id in sorted(RELEASE_GATES & gates.keys()):
+        result = gates[gate_id]
+        if result["status"] != "passed":
+            errors.append(f"release gate did not pass: {gate_id} ({result['status']})")
+        try:
+            log_sha256 = sha256_hex((evidence_dir / f"{gate_id}.log").read_bytes())
+        except OSError as exc:
+            errors.append(f"could not read release gate log {gate_id}: {exc}")
+        else:
+            if log_sha256 != result["log_sha256"]:
+                errors.append(f"release gate log SHA-256 mismatch: {gate_id}")
     return errors
 
 
@@ -823,8 +875,17 @@ def run_static_gates(root: pathlib.Path) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    argparse.ArgumentParser(description="Run EDI Framework static quality gates.").parse_args(argv)
-    return run_static_gates(REPO_ROOT)
+    parser = argparse.ArgumentParser(description="Check static quality gates or pinned release evidence.")
+    parser.add_argument("--check-release-evidence", nargs=2, metavar=("DIR", "MANIFEST_SHA256"))
+    args = parser.parse_args(argv)
+    if args.check_release_evidence is None:
+        return run_static_gates(REPO_ROOT)
+    directory, digest = args.check_release_evidence
+    if errors := validate_release_evidence(pathlib.Path(directory), REPO_ROOT, digest):
+        print("\n".join(errors), file=sys.stderr)
+        return 1
+    print("All required nightly gates passed; release evidence hashes match this checkout.")
+    return 0
 
 
 if __name__ == "__main__":

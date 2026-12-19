@@ -150,7 +150,7 @@ python3 -B -m quality.r12_wal_delta queue.json wal.cell-a.ndjson > wal-delta.cel
 
 The delta tool checks every sample's run ID. It requires samples before the offer window, within it, and at or after both the window end and the last commit across all cells. It also rejects changes in writer label, WAL timeline, postmaster start or statistics reset time, standby samples, non-increasing timestamps, or decreases in LSN or counters. It reports first-to-last deltas; it does not prove continuous sampling or authenticate the writer label or clocks. `pg_stat_wal` counters cover the entire writer, not a database or tenant, and may lag. `wal_lsn_advance_bytes` measures WAL insertion-position progress, not application-only WAL bytes. Measure CPU, I/O, cost, and AI quotas separately.
 
-`scripts/run-quality-gates.sh --pr` / `--nightly` records commands, results, and log hashes. `invariants_verified` lists only checks backed by all required gates on a clean commit; it is neither release approval nor Azure benchmark evidence. The old report is retained at `quality/evidence/legacy-manifest.json` for comparison.
+`scripts/run-quality-gates.sh --pr` / `--nightly` records commands, results, and log hashes. On a clean checkout of the candidate commit, run `python3 -B -m quality.check_quality_gates --check-release-evidence DIR MANIFEST_SHA256` to require every nightly gate to pass and verify the log and source hashes. `DIR` must contain `manifest.json` and all gate logs. Obtain the manifest SHA-256 separately from the trusted runner. `invariants_verified` lists the invariants backed by the required gates; this check does not establish Azure benchmark results or production approval. The old report is retained at `quality/evidence/legacy-manifest.json` for comparison.
 
 ---
 
@@ -176,20 +176,21 @@ The delta tool checks every sample's run ID. It requires samples before the offe
 ## 4.3 Release Readiness Gates, Tripartite Sign-Off & Staged Canary Rollout (P6: `src/p6_readiness.rs`)
 
 ### 1. `R01`–`R18` Traceability Matrix & Topology Scope Gate
-- `TraceabilityMatrix::evaluate_release_readiness` audits cryptographic evidence across all 18 architectural review requirements (`R01` through `R18`).
-- Any unverified `P0` or `P1` requirement blocks release readiness.
+- `TraceabilityMatrix::evaluate_release_readiness` checks evidence records across all 18 architectural review requirements (`R01` through `R18`).
+- Any unverified, applicable `P0` or `P1` requirement blocks release readiness.
 - **Deployment Topology Scopes (`DeploymentTopologyScope`)**:
-  - `SingleRegionPrimary` (region-agnostic single-region deployment for US, Europe, UK, or APAC primary regions—and its `SingleRegionJapanEast` alias) allows release when all `P0`/`P1` core and P5 requirements are verified while `R10` (multi-region DR) is tracked as pending external secondary-region target.
+  - `SingleRegionPrimary` (region-agnostic single-region deployment for US, Europe, UK, or APAC primary regions—and its `SingleRegionJapanEast` alias) allows release when all `P0`/`P1` core requirements and, if enabled, P5 requirements are verified. `R10` (multi-region DR) need not be verified for this scope.
   - `RegionalDrRequired` strictly blocks release (`RegionalDrUnverified`) until multi-region DR evidence (`RPO <= 900s`, `RTO <= 14,400s`, 4-system reconciliation, and source egress fencing across distinct primary and recovery regions) is verified.
 
 ### 2. Tripartite Stakeholder Approval (`StakeholderApproval`)
 Starting a production rollout requires signed approvals from three distinct principals:
 - **Business**, **Security**, and **Sre** roles must each sign with a unique `approver_principal_id`.
-- Every signature must bind to the exact `manifest_sha256` of the `TraceabilityMatrix` and carry an approval timestamp newer than the latest evidence artifact.
+- Generate `TraceabilityMatrix::manifest_sha256` with the intended topology scope, P5 setting, and candidate bundle. All three approvals must bind to that digest, which covers the candidate image, SBOM and provenance digests and all requirement records including regional DR measurements. Each approval timestamp must be strictly later than the latest evidence timestamp. Reissue approvals made against the old digest format.
+- The evaluator checks approval records for consistency; it does not authenticate signatures, roles, or evidence. A trusted deployment controller must verify those and confirm that the actual target and configuration match the approval.
 
 ### 3. Single-Cell Canary Promotion & Automatic Rollback (`StagedRolloutController`)
 Rollouts progress through verifiable stages with automatic rollback guardrails:
-1. **`CanarySingleCell`**: Deploys the signed artifact bundle (pinned container `sha256` digest, SPDX SBOM digest, and SLSA provenance digest) to a single canary cell for at least the minimum observation window (default 60 minutes).
+1. **`CanarySingleCell`**: Allows only the artifact bundle covered by the readiness decision to advance to a single canary cell for at least the minimum observation window (default 60 minutes).
 2. **`ExpandedMultiCell` / `FullProduction`**: Expands to additional cells only after the canary window completes with zero guardrail breaches.
 3. **`HaltedAndRolledBack` (Automatic Fence & Rollback)**:
    - Immediately fences active cells and rolls back to the known-good `rollback_bundle` digest if telemetry reports any breach across: (1) ingress p99 > 500 ms, (2) processing p99 > 5,000 ms, (3) error-budget burn rate > threshold, (4) duplicate business effects (`> 0`), (5) automatic resends of `UNKNOWN` deliveries (`> 0`), (6) audit gaps or secret leaks (`> 0`), or (7) cross-tenant/fence violations (`> 0`).

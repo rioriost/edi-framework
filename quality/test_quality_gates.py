@@ -8,12 +8,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from quality.check_quality_gates import (  # noqa: E402
+    RELEASE_GATES,
     GateResult,
     build_evidence_manifest,
     check_clone_disposition_and_independence,
@@ -28,6 +30,7 @@ from quality.check_quality_gates import (  # noqa: E402
     check_tautological_assertions_in_text,
     check_workflow_pinning_in_text,
     validate_evidence_manifest_dict,
+    validate_release_evidence,
     verified_invariants,
 )
 from quality.r12_wal_delta import summarize as summarize_wal  # noqa: E402
@@ -351,6 +354,50 @@ jobs:
                     f"{field} does not match the verification checkout",
                     validate_evidence_manifest_dict(manifest | {field: changed}, REPO_ROOT),
                 )
+
+    def test_release_evidence_requires_pinned_complete_nightly_and_intact_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "quality.check_quality_gates.evidence_checkout", return_value=("a" * 40, False),
+        ):
+            directory = pathlib.Path(tmp)
+            path = directory / "manifest.json"
+            results: list[GateResult] = []
+            for gate in sorted(RELEASE_GATES):
+                log = f"executed {gate}\n".encode()
+                (directory / f"{gate}.log").write_bytes(log)
+                results.append({
+                    "gate_id": gate, "command": ["test"], "status": "passed",
+                    "summary": "exit 0", "log_sha256": sha256_hex(log),
+                })
+            manifest = build_evidence_manifest(REPO_ROOT, mode="nightly", gate_results=results)
+            atomic_write_json(path, manifest)
+            pin = sha256_hex(path.read_bytes())
+            self.assertFalse(validate_release_evidence(directory, REPO_ROOT, pin))
+            for changed, error in (
+                ({"mode": "pr"}, "requires nightly"),
+                ({"mode": ["nightly"]}, "invalid mode"),
+                ({"tool_versions": {}}, "tool_versions must be a non-empty object"),
+                ({"gate_results": [r for r in results if r["gate_id"] != "mutation"]}, "missing release gates: mutation"),
+                ({"gate_results": [
+                    r | {"status": "skipped"} if r["gate_id"] == "mutation" else r for r in results
+                ]}, "did not pass: mutation"),
+            ):
+                with self.subTest(error=error):
+                    atomic_write_json(path, manifest | changed)
+                    self.assertTrue(any(
+                        error in message for message in
+                        validate_release_evidence(directory, REPO_ROOT, sha256_hex(path.read_bytes()))
+                    ))
+            self.assertIn(
+                "manifest.json SHA-256 does not match the release pin",
+                validate_release_evidence(directory, REPO_ROOT, pin),
+            )
+            atomic_write_json(path, manifest)
+            (directory / "fmt.log").unlink()
+            (directory / "mutation.log").write_bytes(b"changed log\n")
+            errors = validate_release_evidence(directory, REPO_ROOT, pin)
+            self.assertTrue(any("could not read release gate log fmt" in message for message in errors), errors)
+            self.assertIn("release gate log SHA-256 mismatch: mutation", errors)
 
     def test_invariant_evidence_requires_every_check_and_clean_provenance(self) -> None:
         results: list[GateResult] = [
