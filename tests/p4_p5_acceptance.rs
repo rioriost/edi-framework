@@ -290,10 +290,10 @@ fn p4_and_p5_end_to_end_pipeline_verifies_invariants_inv01_through_inv07() {
 
     // 6. P6: R01-R18 traceability gate, Business/Security/SRE tripartite approval, and staged canary rollout/rollback.
     use edi_local::p6_readiness::{
-        CellTelemetrySample, DeploymentTopologyScope, GuardrailThresholds, ReadinessBlockReason,
-        RequirementEvidence, ReviewRequirementId, RolloutStage, SignedArtifactBundle,
-        StagedRolloutController, StakeholderApproval, StakeholderRole, TraceabilityMatrix,
-        VerificationStatus,
+        CellTelemetrySample, DeploymentTopologyScope, GuardrailThresholds, P6RolloutError,
+        ReadinessBlockReason, RequirementEvidence, ReviewRequirementId, RolloutStage,
+        SignedArtifactBundle, StagedRolloutController, StakeholderApproval, StakeholderRole,
+        TraceabilityMatrix, VerificationStatus,
     };
 
     let mut matrix = TraceabilityMatrix::new();
@@ -375,23 +375,42 @@ fn p4_and_p5_end_to_end_pipeline_verifies_invariants_inv01_through_inv07() {
     )
     .unwrap();
 
-    rollout.start_canary(&je_report, "cell-01").unwrap();
-    rollout
-        .ingest_telemetry(&CellTelemetrySample {
-            cell_id: "cell-01".into(),
-            observed_duration_ms: 3_600_000,
-            ingress_p99_ms: 310,
-            processing_p99_ms: 1_900,
-            error_budget_burn_rate_milli: 400,
-            duplicate_business_effects: 0,
-            unknown_auto_resends: 0,
-            audit_gaps_or_secret_leaks: 0,
-            cross_tenant_or_fence_violations: 0,
+    let start = 1_700_000_060_000;
+    let midpoint = start + 1_800_000;
+    let window_end = midpoint + 1_800_000;
+    rollout.start_canary(&je_report, "cell-01", start).unwrap();
+    let mut healthy = CellTelemetrySample {
+        cell_id: "cell-01".into(),
+        window_start_epoch_ms: start,
+        window_end_epoch_ms: midpoint,
+        ingress_p99_ms: 310,
+        processing_p99_ms: 1_900,
+        error_budget_burn_rate_milli: 400,
+        duplicate_business_effects: 0,
+        unknown_auto_resends: 0,
+        audit_gaps_or_secret_leaks: 0,
+        cross_tenant_or_fence_violations: 0,
+    };
+    rollout.ingest_telemetry(&healthy, midpoint).unwrap();
+    let next_cells = BTreeSet::from(["cell-02".into()]);
+    assert_eq!(
+        rollout.ingest_telemetry(&healthy, midpoint + 1),
+        Err(P6RolloutError::OverlappingCanaryWindow {
+            start_ms: start,
+            observed_through_ms: midpoint,
         })
-        .unwrap();
-    rollout
-        .expand_cells(BTreeSet::from(["cell-02".into()]))
-        .unwrap();
+    );
+    assert_eq!(
+        rollout.expand_cells(next_cells.clone()),
+        Err(P6RolloutError::InsufficientCanaryObservation {
+            observed_ms: 1_800_000,
+            required_ms: 3_600_000,
+        })
+    );
+    healthy.window_start_epoch_ms = midpoint;
+    healthy.window_end_epoch_ms = window_end;
+    rollout.ingest_telemetry(&healthy, window_end).unwrap();
+    rollout.expand_cells(next_cells).unwrap();
     assert!(matches!(
         rollout.stage(),
         RolloutStage::FullProduction { active_cells } if active_cells.len() == 2
@@ -399,17 +418,21 @@ fn p4_and_p5_end_to_end_pipeline_verifies_invariants_inv01_through_inv07() {
 
     // Inject SLO burn and latency threshold breach -> automatic halt and rollback
     rollout
-        .ingest_telemetry(&CellTelemetrySample {
-            cell_id: "cell-02".into(),
-            observed_duration_ms: 60_000,
-            ingress_p99_ms: 540,
-            processing_p99_ms: 2_200,
-            error_budget_burn_rate_milli: 1_500,
-            duplicate_business_effects: 0,
-            unknown_auto_resends: 0,
-            audit_gaps_or_secret_leaks: 0,
-            cross_tenant_or_fence_violations: 0,
-        })
+        .ingest_telemetry(
+            &CellTelemetrySample {
+                cell_id: "cell-02".into(),
+                window_start_epoch_ms: window_end,
+                window_end_epoch_ms: window_end + 60_000,
+                ingress_p99_ms: 540,
+                processing_p99_ms: 2_200,
+                error_budget_burn_rate_milli: 1_500,
+                duplicate_business_effects: 0,
+                unknown_auto_resends: 0,
+                audit_gaps_or_secret_leaks: 0,
+                cross_tenant_or_fence_violations: 0,
+            },
+            window_end + 60_000,
+        )
         .unwrap();
     assert_eq!(rollout.active_image_digest(), rollback_bundle.image_digest);
 }

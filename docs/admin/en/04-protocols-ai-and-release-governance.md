@@ -195,6 +195,8 @@ Rollouts progress through verifiable stages with automatic rollback guardrails:
 3. **`HaltedAndRolledBack` (Automatic Fence & Rollback)**:
    - Immediately fences active cells and rolls back to the known-good `rollback_bundle` digest if telemetry reports any breach across: (1) ingress p99 > 500 ms, (2) processing p99 > 5,000 ms, (3) error-budget burn rate > threshold, (4) duplicate business effects (`> 0`), (5) automatic resends of `UNKNOWN` deliveries (`> 0`), (6) audit gaps or secret leaks (`> 0`), or (7) cross-tenant/fence violations (`> 0`).
 
+Pass the candidate's actual activation time for the canary cell to `start_canary` and a trusted receipt time to `ingest_telemetry`, both in UTC epoch milliseconds. Each `CellTelemetrySample` uses the half-open interval `[window_start_epoch_ms, window_end_epoch_ms)`; the old duration-only field is not accepted. Pre-activation, future-dated, replayed, or overlapping healthy windows earn no credit. A gap restarts the observation at the next healthy interval. Only breaches from active cells can trigger rollback. Before expanding, the deployment executor must confirm that the telemetry is current, complete, and from the deployed candidate revision.
+
 ---
 
 ## 4.4 Production Go-Live Checklist for Administrators

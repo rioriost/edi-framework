@@ -502,7 +502,8 @@ impl Default for GuardrailThresholds {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CellTelemetrySample {
     pub cell_id: String,
-    pub observed_duration_ms: u64,
+    pub window_start_epoch_ms: u64,
+    pub window_end_epoch_ms: u64,
     pub ingress_p99_ms: u64,
     pub processing_p99_ms: u64,
     pub error_budget_burn_rate_milli: u64,
@@ -552,6 +553,8 @@ pub enum RolloutStage {
     Blocked,
     CanarySingleCell {
         canary_cell: String,
+        started_at_epoch_ms: u64,
+        observed_through_epoch_ms: u64,
         observed_healthy_ms: u64,
     },
     ExpandedMultiCell {
@@ -577,8 +580,27 @@ pub enum P6RolloutError {
     InvalidArtifactBundle,
     #[error("candidate image digest must differ from rollback image digest")]
     IdenticalCandidateAndRollbackDigest,
+    #[error("minimum canary observation duration must be positive")]
+    InvalidCanaryObservationDuration,
     #[error("invalid rollout transition from current stage")]
     InvalidStageTransition,
+    #[error(
+        "telemetry window [{start_ms}, {end_ms}) must have positive duration and end by receipt at {received_ms}"
+    )]
+    InvalidTelemetryWindow {
+        start_ms: u64,
+        end_ms: u64,
+        received_ms: u64,
+    },
+    #[error("telemetry starts at {start_ms}, before canary activation at {started_at_ms}")]
+    TelemetryPredatesCanary { start_ms: u64, started_at_ms: u64 },
+    #[error(
+        "healthy canary telemetry starts at {start_ms}, before observed cutoff {observed_through_ms}"
+    )]
+    OverlappingCanaryWindow {
+        start_ms: u64,
+        observed_through_ms: u64,
+    },
     #[error(
         "canary observation window ({observed_ms} ms) is shorter than required ({required_ms} ms)"
     )]
@@ -608,6 +630,9 @@ impl StagedRolloutController {
         if candidate_bundle.image_digest == rollback_bundle.image_digest {
             return Err(P6RolloutError::IdenticalCandidateAndRollbackDigest);
         }
+        if thresholds.min_canary_observation_ms == 0 {
+            return Err(P6RolloutError::InvalidCanaryObservationDuration);
+        }
         Ok(Self {
             all_cells,
             thresholds,
@@ -636,6 +661,7 @@ impl StagedRolloutController {
         &mut self,
         readiness: &ReleaseReadinessReport,
         canary_cell: &str,
+        started_at_epoch_ms: u64,
     ) -> Result<(), P6RolloutError> {
         if !readiness.is_ready() {
             return Err(P6RolloutError::ReadinessNotMet);
@@ -651,14 +677,47 @@ impl StagedRolloutController {
         }
         self.stage = RolloutStage::CanarySingleCell {
             canary_cell: canary_cell.to_owned(),
+            started_at_epoch_ms,
+            observed_through_epoch_ms: started_at_epoch_ms,
             observed_healthy_ms: 0,
         };
         Ok(())
     }
 
-    pub fn ingest_telemetry(&mut self, sample: &CellTelemetrySample) -> Result<(), P6RolloutError> {
-        if !self.all_cells.contains(&sample.cell_id) {
-            return Err(P6RolloutError::UnknownCell(sample.cell_id.clone()));
+    pub fn ingest_telemetry(
+        &mut self,
+        sample: &CellTelemetrySample,
+        received_at_epoch_ms: u64,
+    ) -> Result<(), P6RolloutError> {
+        let start = sample.window_start_epoch_ms;
+        let end = sample.window_end_epoch_ms;
+        match &self.stage {
+            RolloutStage::CanarySingleCell {
+                canary_cell,
+                started_at_epoch_ms,
+                ..
+            } if *canary_cell == sample.cell_id => {
+                if start < *started_at_epoch_ms {
+                    return Err(P6RolloutError::TelemetryPredatesCanary {
+                        start_ms: start,
+                        started_at_ms: *started_at_epoch_ms,
+                    });
+                }
+            }
+            RolloutStage::ExpandedMultiCell { active_cells }
+            | RolloutStage::FullProduction { active_cells }
+                if active_cells.contains(&sample.cell_id) => {}
+            RolloutStage::Blocked | RolloutStage::HaltedAndRolledBack { .. } => {
+                return Err(P6RolloutError::InvalidStageTransition);
+            }
+            _ => return Err(P6RolloutError::UnknownCell(sample.cell_id.clone())),
+        }
+        if end <= start || end > received_at_epoch_ms {
+            return Err(P6RolloutError::InvalidTelemetryWindow {
+                start_ms: start,
+                end_ms: end,
+                received_ms: received_at_epoch_ms,
+            });
         }
         let breaches = self.evaluate_sample(sample);
         if !breaches.is_empty() {
@@ -668,8 +727,9 @@ impl StagedRolloutController {
                 }
                 RolloutStage::ExpandedMultiCell { active_cells }
                 | RolloutStage::FullProduction { active_cells } => active_cells.clone(),
-                RolloutStage::Blocked => BTreeSet::from([sample.cell_id.clone()]),
-                RolloutStage::HaltedAndRolledBack { fenced_cells, .. } => fenced_cells.clone(),
+                RolloutStage::Blocked | RolloutStage::HaltedAndRolledBack { .. } => {
+                    return Err(P6RolloutError::InvalidStageTransition);
+                }
             };
             self.stage = RolloutStage::HaltedAndRolledBack {
                 breaches,
@@ -680,14 +740,22 @@ impl StagedRolloutController {
         }
 
         if let RolloutStage::CanarySingleCell {
-            canary_cell,
+            observed_through_epoch_ms,
             observed_healthy_ms,
+            ..
         } = &mut self.stage
         {
-            if canary_cell != &sample.cell_id {
-                return Err(P6RolloutError::UnknownCell(sample.cell_id.clone()));
+            if start < *observed_through_epoch_ms {
+                return Err(P6RolloutError::OverlappingCanaryWindow {
+                    start_ms: start,
+                    observed_through_ms: *observed_through_epoch_ms,
+                });
             }
-            *observed_healthy_ms = observed_healthy_ms.saturating_add(sample.observed_duration_ms);
+            if start > *observed_through_epoch_ms {
+                *observed_healthy_ms = 0;
+            }
+            *observed_healthy_ms += end - start;
+            *observed_through_epoch_ms = end;
         }
         Ok(())
     }
@@ -700,6 +768,7 @@ impl StagedRolloutController {
             RolloutStage::CanarySingleCell {
                 canary_cell,
                 observed_healthy_ms,
+                ..
             } => {
                 if *observed_healthy_ms < self.thresholds.min_canary_observation_ms {
                     return Err(P6RolloutError::InsufficientCanaryObservation {
@@ -800,6 +869,8 @@ fn is_canonical_sha256(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CANARY_START_MS: u64 = 1_700_000_020_000;
 
     fn sample_digest(byte: u8) -> String {
         format!("{:02x}", byte).repeat(32)
@@ -1106,7 +1177,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                controller.start_canary(&ready_report, "cell-je-01"),
+                controller.start_canary(&ready_report, "cell-je-01", CANARY_START_MS),
                 Err(P6RolloutError::CandidateBundleMismatch)
             );
             assert_eq!(controller.stage(), &RolloutStage::Blocked);
@@ -1157,6 +1228,111 @@ mod tests {
         );
     }
 
+    fn healthy_window(cell: &str, start: u64, end: u64) -> CellTelemetrySample {
+        CellTelemetrySample {
+            cell_id: cell.to_owned(),
+            window_start_epoch_ms: CANARY_START_MS + start,
+            window_end_epoch_ms: CANARY_START_MS + end,
+            ingress_p99_ms: 210,
+            processing_p99_ms: 1_450,
+            error_budget_burn_rate_milli: 250,
+            duplicate_business_effects: 0,
+            unknown_auto_resends: 0,
+            audit_gaps_or_secret_leaks: 0,
+            cross_tenant_or_fence_violations: 0,
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_windows_and_requires_new_contiguous_coverage_after_gap() {
+        let candidate = sample_bundle(0x11, 0x22, 0x33);
+        let rollback = sample_bundle(0x99, 0x88, 0x77);
+        let topology = DeploymentTopologyScope::SingleRegionPrimary;
+        let matrix = populate_verified_matrix(false);
+        let approvals = approvals_for(&matrix, topology, false, &candidate);
+        let readiness = matrix.evaluate_release_readiness(topology, false, &candidate, &approvals);
+        let additional_cells = BTreeSet::from(["cell-je-02".to_owned()]);
+        let all_cells = BTreeSet::from(["cell-je-01".to_owned(), "cell-je-02".to_owned()]);
+        assert!(matches!(
+            StagedRolloutController::new(
+                all_cells.clone(),
+                GuardrailThresholds {
+                    min_canary_observation_ms: 0,
+                    ..GuardrailThresholds::default()
+                },
+                candidate.clone(),
+                rollback.clone(),
+            ),
+            Err(P6RolloutError::InvalidCanaryObservationDuration)
+        ));
+        let mut controller = StagedRolloutController::new(
+            all_cells,
+            GuardrailThresholds::default(),
+            candidate,
+            rollback,
+        )
+        .expect("valid controller");
+        controller
+            .start_canary(&readiness, "cell-je-01", CANARY_START_MS)
+            .expect("canary starts");
+
+        let first = healthy_window("cell-je-01", 0, 1_800_000);
+        controller
+            .ingest_telemetry(&first, first.window_end_epoch_ms)
+            .expect("first half-window");
+        let overlap = healthy_window("cell-je-01", 900_000, 2_700_000);
+        assert_eq!(
+            controller.ingest_telemetry(&overlap, overlap.window_end_epoch_ms),
+            Err(P6RolloutError::OverlappingCanaryWindow {
+                start_ms: overlap.window_start_epoch_ms,
+                observed_through_ms: first.window_end_epoch_ms,
+            })
+        );
+        let mut too_early = first.clone();
+        too_early.window_start_epoch_ms -= 1;
+        assert_eq!(
+            controller.ingest_telemetry(&too_early, first.window_end_epoch_ms),
+            Err(P6RolloutError::TelemetryPredatesCanary {
+                start_ms: too_early.window_start_epoch_ms,
+                started_at_ms: CANARY_START_MS,
+            })
+        );
+        let future = healthy_window("cell-je-01", 1_800_000, 3_600_000);
+        let empty = healthy_window("cell-je-01", 1_800_000, 1_800_000);
+        for (invalid, received_at) in [
+            (future, first.window_end_epoch_ms),
+            (empty, first.window_end_epoch_ms),
+        ] {
+            assert_eq!(
+                controller.ingest_telemetry(&invalid, received_at),
+                Err(P6RolloutError::InvalidTelemetryWindow {
+                    start_ms: invalid.window_start_epoch_ms,
+                    end_ms: invalid.window_end_epoch_ms,
+                    received_ms: received_at,
+                })
+            );
+        }
+
+        let after_gap = healthy_window("cell-je-01", 1_800_001, 3_600_001);
+        controller
+            .ingest_telemetry(&after_gap, after_gap.window_end_epoch_ms)
+            .expect("begin a new continuous window");
+        assert_eq!(
+            controller.expand_cells(additional_cells.clone()),
+            Err(P6RolloutError::InsufficientCanaryObservation {
+                observed_ms: 1_800_000,
+                required_ms: 3_600_000,
+            })
+        );
+        let contiguous = healthy_window("cell-je-01", 3_600_001, 5_400_001);
+        controller
+            .ingest_telemetry(&contiguous, contiguous.window_end_epoch_ms)
+            .expect("complete the new continuous window");
+        controller
+            .expand_cells(additional_cells)
+            .expect("contiguous 60-minute observation allows expansion");
+    }
+
     #[test]
     fn enforces_staged_single_cell_canary_promotion_and_auto_rollback_on_threshold_breach() {
         let matrix = populate_verified_matrix(true);
@@ -1186,25 +1362,28 @@ mod tests {
             controller.expand_cells(BTreeSet::from(["cell-je-02".to_owned()])),
             Err(P6RolloutError::InvalidStageTransition)
         );
+        let mut breach = healthy_window("cell-je-02", 0, 60_000);
+        breach.ingress_p99_ms = 680;
+        breach.error_budget_burn_rate_milli = 1_800;
+        breach.unknown_auto_resends = 1;
+        assert_eq!(
+            controller.ingest_telemetry(&breach, breach.window_end_epoch_ms),
+            Err(P6RolloutError::InvalidStageTransition)
+        );
 
         controller
-            .start_canary(&readiness, "cell-je-01")
+            .start_canary(&readiness, "cell-je-01", CANARY_START_MS)
             .expect("canary starts");
         assert_eq!(controller.active_image_digest(), candidate.image_digest);
+        assert_eq!(
+            controller.ingest_telemetry(&breach, breach.window_end_epoch_ms),
+            Err(P6RolloutError::UnknownCell(breach.cell_id.clone()))
+        );
 
         // Partial observation window (30 min < 60 min required) blocks expansion
+        let first = healthy_window("cell-je-01", 0, 1_800_000);
         controller
-            .ingest_telemetry(&CellTelemetrySample {
-                cell_id: "cell-je-01".to_owned(),
-                observed_duration_ms: 1_800_000,
-                ingress_p99_ms: 210,
-                processing_p99_ms: 1_450,
-                error_budget_burn_rate_milli: 250,
-                duplicate_business_effects: 0,
-                unknown_auto_resends: 0,
-                audit_gaps_or_secret_leaks: 0,
-                cross_tenant_or_fence_violations: 0,
-            })
+            .ingest_telemetry(&first, first.window_end_epoch_ms)
             .expect("healthy sample");
         assert!(matches!(
             controller.expand_cells(BTreeSet::from(["cell-je-02".to_owned()])),
@@ -1212,18 +1391,9 @@ mod tests {
         ));
 
         // Complete the 60-minute canary window and expand to cell-je-02
+        let second = healthy_window("cell-je-01", 1_800_000, 3_600_000);
         controller
-            .ingest_telemetry(&CellTelemetrySample {
-                cell_id: "cell-je-01".to_owned(),
-                observed_duration_ms: 1_800_000,
-                ingress_p99_ms: 220,
-                processing_p99_ms: 1_500,
-                error_budget_burn_rate_milli: 300,
-                duplicate_business_effects: 0,
-                unknown_auto_resends: 0,
-                audit_gaps_or_secret_leaks: 0,
-                cross_tenant_or_fence_violations: 0,
-            })
+            .ingest_telemetry(&second, second.window_end_epoch_ms)
             .expect("second healthy sample");
         controller
             .expand_cells(BTreeSet::from(["cell-je-02".to_owned()]))
@@ -1234,18 +1404,18 @@ mod tests {
         ));
 
         // Inject threshold deviation on cell-je-02 -> immediate halt, fence, and rollback to known-good digest
+        breach.window_start_epoch_ms += 3_600_000;
+        breach.window_end_epoch_ms += 3_600_000;
+        let inactive = CellTelemetrySample {
+            cell_id: "cell-je-03".to_owned(),
+            ..breach.clone()
+        };
+        assert_eq!(
+            controller.ingest_telemetry(&inactive, inactive.window_end_epoch_ms),
+            Err(P6RolloutError::UnknownCell(inactive.cell_id.clone()))
+        );
         controller
-            .ingest_telemetry(&CellTelemetrySample {
-                cell_id: "cell-je-02".to_owned(),
-                observed_duration_ms: 60_000,
-                ingress_p99_ms: 680,
-                processing_p99_ms: 2_100,
-                error_budget_burn_rate_milli: 1_800,
-                duplicate_business_effects: 0,
-                unknown_auto_resends: 1,
-                audit_gaps_or_secret_leaks: 0,
-                cross_tenant_or_fence_violations: 0,
-            })
+            .ingest_telemetry(&breach, breach.window_end_epoch_ms)
             .expect("breach handled");
 
         assert_eq!(controller.active_image_digest(), rollback.image_digest);
@@ -1261,5 +1431,12 @@ mod tests {
             }
             other => panic!("expected HaltedAndRolledBack, got {other:?}"),
         }
+        let halted = controller.stage().clone();
+        breach.unknown_auto_resends = 2;
+        assert_eq!(
+            controller.ingest_telemetry(&breach, breach.window_end_epoch_ms),
+            Err(P6RolloutError::InvalidStageTransition)
+        );
+        assert_eq!(controller.stage(), &halted);
     }
 }

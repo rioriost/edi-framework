@@ -941,20 +941,25 @@ fn mutation_guard_p6_readiness_and_canary_auto_rollback() {
         rollback.clone(),
     )
     .unwrap();
-    controller.start_canary(&report, "cell-01").unwrap();
-    controller
-        .ingest_telemetry(&CellTelemetrySample {
-            cell_id: "cell-01".to_owned(),
-            observed_duration_ms: 60_000,
-            ingress_p99_ms: 180,
-            processing_p99_ms: 800,
-            error_budget_burn_rate_milli: 200,
-            duplicate_business_effects: 1,
-            unknown_auto_resends: 0,
-            audit_gaps_or_secret_leaks: 0,
-            cross_tenant_or_fence_violations: 0,
-        })
-        .unwrap();
+    let start = 1_700_000_020_000;
+    let end = start + 60_000;
+    controller.start_canary(&report, "cell-01", start).unwrap();
+    let mut sample = CellTelemetrySample {
+        cell_id: "cell-01".to_owned(),
+        window_start_epoch_ms: start,
+        window_end_epoch_ms: end,
+        ingress_p99_ms: 180,
+        processing_p99_ms: 800,
+        error_budget_burn_rate_milli: 200,
+        duplicate_business_effects: 0,
+        unknown_auto_resends: 0,
+        audit_gaps_or_secret_leaks: 0,
+        cross_tenant_or_fence_violations: 0,
+    };
+    controller.ingest_telemetry(&sample, end).unwrap();
+    // A corrected sample can still trigger rollback for a window already observed as healthy.
+    sample.duplicate_business_effects = 1;
+    controller.ingest_telemetry(&sample, end + 1).unwrap();
     assert_eq!(controller.active_image_digest(), rollback.image_digest);
     assert!(matches!(
         controller.stage(),
