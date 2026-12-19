@@ -291,7 +291,7 @@ fn p4_and_p5_end_to_end_pipeline_verifies_invariants_inv01_through_inv07() {
     // 6. P6: R01-R18 traceability gate, Business/Security/SRE tripartite approval, and staged canary rollout/rollback.
     use edi_local::p6_readiness::{
         CellTelemetrySample, DeploymentTopologyScope, GuardrailThresholds, P6RolloutError,
-        ReadinessBlockReason, RequirementEvidence, ReviewRequirementId, RolloutStage,
+        ReadinessBlockReason, RequirementEvidence, ReviewRequirementId, RolloutPlan, RolloutStage,
         SignedArtifactBundle, StagedRolloutController, StakeholderApproval, StakeholderRole,
         TraceabilityMatrix, VerificationStatus,
     };
@@ -315,13 +315,30 @@ fn p4_and_p5_end_to_end_pipeline_verifies_invariants_inv01_through_inv07() {
         });
     }
 
-    let candidate_bundle = SignedArtifactBundle {
-        image_digest: format!("sha256:{}", "1a".repeat(32)),
-        sbom_spdx_sha256: "2b".repeat(32),
-        slsa_provenance_sha256: "3c".repeat(32),
+    let plan = RolloutPlan {
+        target_sha256: "4d".repeat(32),
+        topology_scope: DeploymentTopologyScope::SingleRegionJapanEast,
+        p5_graph_ai_enabled: true,
+        cells: BTreeSet::from(["cell-01".into(), "cell-02".into()]),
+        canary_cell: "cell-01".into(),
+        candidate_bundle: SignedArtifactBundle {
+            image_digest: format!("sha256:{}", "1a".repeat(32)),
+            sbom_spdx_sha256: "2b".repeat(32),
+            slsa_provenance_sha256: "3c".repeat(32),
+        },
+        rollback_bundle: SignedArtifactBundle {
+            image_digest: format!("sha256:{}", "0f".repeat(32)),
+            sbom_spdx_sha256: "0e".repeat(32),
+            slsa_provenance_sha256: "0d".repeat(32),
+        },
+        thresholds: GuardrailThresholds::default(),
     };
     let evaluate_scope = |topology| {
-        let manifest_sha256 = matrix.manifest_sha256(topology, true, &candidate_bundle);
+        let scoped_plan = RolloutPlan {
+            topology_scope: topology,
+            ..plan.clone()
+        };
+        let manifest_sha256 = matrix.manifest_sha256(&scoped_plan);
         let approvals = [
             (
                 StakeholderRole::Business,
@@ -343,7 +360,7 @@ fn p4_and_p5_end_to_end_pipeline_verifies_invariants_inv01_through_inv07() {
             approved_audit_and_worm_retention: true,
             approved_recovery_and_dr_scope: true,
         });
-        matrix.evaluate_release_readiness(topology, true, &candidate_bundle, &approvals)
+        matrix.evaluate_release_readiness(&scoped_plan, &approvals)
     };
 
     // Regional DR required scope is blocked while Japan West GA / R10 is pending
@@ -351,7 +368,7 @@ fn p4_and_p5_end_to_end_pipeline_verifies_invariants_inv01_through_inv07() {
     assert!(!dr_report.is_ready());
     assert!(
         dr_report
-            .block_reasons
+            .block_reasons()
             .contains(&ReadinessBlockReason::RegionalDrUnverified)
     );
 
@@ -362,23 +379,13 @@ fn p4_and_p5_end_to_end_pipeline_verifies_invariants_inv01_through_inv07() {
     let je_report = evaluate_scope(DeploymentTopologyScope::SingleRegionJapanEast);
     assert!(je_report.is_ready());
 
-    let rollback_bundle = SignedArtifactBundle {
-        image_digest: format!("sha256:{}", "0f".repeat(32)),
-        sbom_spdx_sha256: "0e".repeat(32),
-        slsa_provenance_sha256: "0d".repeat(32),
-    };
-    let mut rollout = StagedRolloutController::new(
-        BTreeSet::from(["cell-01".into(), "cell-02".into()]),
-        GuardrailThresholds::default(),
-        candidate_bundle.clone(),
-        rollback_bundle.clone(),
-    )
-    .unwrap();
+    let rollback_digest = plan.rollback_bundle.image_digest.clone();
+    let mut rollout = StagedRolloutController::new(plan).unwrap();
 
     let start = 1_700_000_060_000;
     let midpoint = start + 1_800_000;
     let window_end = midpoint + 1_800_000;
-    rollout.start_canary(&je_report, "cell-01", start).unwrap();
+    rollout.start_canary(&je_report, start).unwrap();
     let mut healthy = CellTelemetrySample {
         cell_id: "cell-01".into(),
         window_start_epoch_ms: start,
@@ -434,5 +441,5 @@ fn p4_and_p5_end_to_end_pipeline_verifies_invariants_inv01_through_inv07() {
             window_end + 60_000,
         )
         .unwrap();
-    assert_eq!(rollout.active_image_digest(), rollback_bundle.image_digest);
+    assert_eq!(rollout.active_image_digest(), rollback_digest);
 }

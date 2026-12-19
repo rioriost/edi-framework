@@ -21,7 +21,7 @@ use edi_local::{
     },
     p6_readiness::{
         CellTelemetrySample, DeploymentTopologyScope, GuardrailBreach, GuardrailThresholds,
-        RequirementEvidence, ReviewRequirementId, RolloutStage, SignedArtifactBundle,
+        RequirementEvidence, ReviewRequirementId, RolloutPlan, RolloutStage, SignedArtifactBundle,
         StagedRolloutController, StakeholderApproval, StakeholderRole, TraceabilityMatrix,
         VerificationStatus,
     },
@@ -886,13 +886,25 @@ fn mutation_guard_p6_readiness_and_canary_auto_rollback() {
             regional_dr: None,
         });
     }
-    let candidate = SignedArtifactBundle {
-        image_digest: format!("sha256:{}", "a".repeat(64)),
-        sbom_spdx_sha256: "b".repeat(64),
-        slsa_provenance_sha256: "c".repeat(64),
+    let plan = RolloutPlan {
+        target_sha256: "1".repeat(64),
+        topology_scope: DeploymentTopologyScope::SingleRegionPrimary,
+        p5_graph_ai_enabled: true,
+        cells: BTreeSet::from(["cell-01".to_owned(), "cell-02".to_owned()]),
+        canary_cell: "cell-01".to_owned(),
+        candidate_bundle: SignedArtifactBundle {
+            image_digest: format!("sha256:{}", "a".repeat(64)),
+            sbom_spdx_sha256: "b".repeat(64),
+            slsa_provenance_sha256: "c".repeat(64),
+        },
+        rollback_bundle: SignedArtifactBundle {
+            image_digest: format!("sha256:{}", "d".repeat(64)),
+            sbom_spdx_sha256: "e".repeat(64),
+            slsa_provenance_sha256: "f".repeat(64),
+        },
+        thresholds: GuardrailThresholds::default(),
     };
-    let topology = DeploymentTopologyScope::SingleRegionPrimary;
-    let manifest_sha = matrix.manifest_sha256(topology, true, &candidate);
+    let manifest_sha = matrix.manifest_sha256(&plan);
     let approvals = vec![
         StakeholderApproval {
             role: StakeholderRole::Business,
@@ -925,25 +937,15 @@ fn mutation_guard_p6_readiness_and_canary_auto_rollback() {
             approved_recovery_and_dr_scope: true,
         },
     ];
-    let report = matrix.evaluate_release_readiness(topology, true, &candidate, &approvals);
+    let report = matrix.evaluate_release_readiness(&plan, &approvals);
     assert!(report.is_ready());
 
     // Canary rollout auto-rolls back immediately on any duplicate_business_effects > 0
-    let rollback = SignedArtifactBundle {
-        image_digest: format!("sha256:{}", "d".repeat(64)),
-        sbom_spdx_sha256: "e".repeat(64),
-        slsa_provenance_sha256: "f".repeat(64),
-    };
-    let mut controller = StagedRolloutController::new(
-        BTreeSet::from(["cell-01".to_owned(), "cell-02".to_owned()]),
-        GuardrailThresholds::default(),
-        candidate,
-        rollback.clone(),
-    )
-    .unwrap();
+    let rollback_digest = plan.rollback_bundle.image_digest.clone();
+    let mut controller = StagedRolloutController::new(plan).unwrap();
     let start = 1_700_000_020_000;
     let end = start + 60_000;
-    controller.start_canary(&report, "cell-01", start).unwrap();
+    controller.start_canary(&report, start).unwrap();
     let mut sample = CellTelemetrySample {
         cell_id: "cell-01".to_owned(),
         window_start_epoch_ms: start,
@@ -960,7 +962,7 @@ fn mutation_guard_p6_readiness_and_canary_auto_rollback() {
     // A corrected sample can still trigger rollback for a window already observed as healthy.
     sample.duplicate_business_effects = 1;
     controller.ingest_telemetry(&sample, end + 1).unwrap();
-    assert_eq!(controller.active_image_digest(), rollback.image_digest);
+    assert_eq!(controller.active_image_digest(), rollback_digest);
     assert!(matches!(
         controller.stage(),
         RolloutStage::HaltedAndRolledBack {

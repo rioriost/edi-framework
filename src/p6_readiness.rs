@@ -1,3 +1,4 @@
+use crate::domain::valid_key;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -222,7 +223,7 @@ pub enum ReadinessBlockReason {
     },
     InvalidEvidenceDigest(ReviewRequirementId),
     RegionalDrUnverified,
-    InvalidCandidateBundle,
+    InvalidRolloutPlan(RolloutPlanError),
     MissingStakeholderApproval(StakeholderRole),
     ApprovalManifestMismatch {
         role: StakeholderRole,
@@ -238,21 +239,31 @@ pub enum ReadinessBlockReason {
     DuplicateApproverPrincipal(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ReleaseReadinessReport {
-    pub topology_scope: DeploymentTopologyScope,
-    pub p5_graph_ai_enabled: bool,
-    pub candidate_bundle: SignedArtifactBundle,
-    pub manifest_sha256: String,
+    rollout_plan: RolloutPlan,
+    manifest_sha256: String,
     pub latest_evidence_epoch_ms: u64,
     pub regional_dr_covered: bool,
     pub p2_backlog_items: Vec<ReviewRequirementId>,
-    pub block_reasons: Vec<ReadinessBlockReason>,
+    block_reasons: Vec<ReadinessBlockReason>,
 }
 
 impl ReleaseReadinessReport {
     pub fn is_ready(&self) -> bool {
         self.block_reasons.is_empty()
+    }
+
+    pub fn block_reasons(&self) -> &[ReadinessBlockReason] {
+        &self.block_reasons
+    }
+
+    pub fn rollout_plan(&self) -> &RolloutPlan {
+        &self.rollout_plan
+    }
+
+    pub fn manifest_sha256(&self) -> &str {
+        &self.manifest_sha256
     }
 }
 
@@ -274,24 +285,35 @@ impl TraceabilityMatrix {
         self.evidence.get(&id)
     }
 
-    pub fn manifest_sha256(
-        &self,
-        topology_scope: DeploymentTopologyScope,
-        p5_graph_ai_enabled: bool,
-        candidate_bundle: &SignedArtifactBundle,
-    ) -> String {
+    pub fn manifest_sha256(&self, plan: &RolloutPlan) -> String {
         let mut hasher = Sha256::new();
         // Versioned binary framing keeps arbitrary evidence strings and raw f64 bits unambiguous.
-        hasher.update(b"edi-local:p6-readiness:v2\0");
-        let topology = match topology_scope {
+        hasher.update(b"edi-local:p6-readiness:v3\0");
+        let topology = match plan.topology_scope {
             DeploymentTopologyScope::SingleRegionPrimary => 0,
             DeploymentTopologyScope::SingleRegionJapanEast => 1,
             DeploymentTopologyScope::RegionalDrRequired => 2,
         };
-        hasher.update([topology, u8::from(p5_graph_ai_enabled)]);
-        hash_manifest_string(&mut hasher, &candidate_bundle.image_digest);
-        hash_manifest_string(&mut hasher, &candidate_bundle.sbom_spdx_sha256);
-        hash_manifest_string(&mut hasher, &candidate_bundle.slsa_provenance_sha256);
+        hasher.update([topology, u8::from(plan.p5_graph_ai_enabled)]);
+        hash_manifest_string(&mut hasher, &plan.target_sha256);
+        hasher.update((plan.cells.len() as u64).to_be_bytes());
+        for cell in &plan.cells {
+            hash_manifest_string(&mut hasher, cell);
+        }
+        hash_manifest_string(&mut hasher, &plan.canary_cell);
+        for bundle in [&plan.candidate_bundle, &plan.rollback_bundle] {
+            hash_manifest_string(&mut hasher, &bundle.image_digest);
+            hash_manifest_string(&mut hasher, &bundle.sbom_spdx_sha256);
+            hash_manifest_string(&mut hasher, &bundle.slsa_provenance_sha256);
+        }
+        for threshold in [
+            plan.thresholds.max_ingress_p99_ms,
+            plan.thresholds.max_processing_p99_ms,
+            plan.thresholds.max_error_budget_burn_rate_milli,
+            plan.thresholds.min_canary_observation_ms,
+        ] {
+            hasher.update(threshold.to_be_bytes());
+        }
 
         for id in ReviewRequirementId::ALL {
             hasher.update(id.code().as_bytes());
@@ -329,9 +351,7 @@ impl TraceabilityMatrix {
 
     pub fn evaluate_release_readiness(
         &self,
-        topology_scope: DeploymentTopologyScope,
-        p5_graph_ai_enabled: bool,
-        candidate_bundle: &SignedArtifactBundle,
+        plan: &RolloutPlan,
         approvals: &[StakeholderApproval],
     ) -> ReleaseReadinessReport {
         let mut block_reasons = Vec::new();
@@ -339,8 +359,8 @@ impl TraceabilityMatrix {
         let mut latest_evidence_epoch_ms = 0_u64;
         let mut regional_dr_covered = false;
 
-        if !candidate_bundle.is_valid() {
-            block_reasons.push(ReadinessBlockReason::InvalidCandidateBundle);
+        if let Err(error) = plan.validate() {
+            block_reasons.push(ReadinessBlockReason::InvalidRolloutPlan(error));
         }
 
         for id in ReviewRequirementId::ALL {
@@ -351,11 +371,11 @@ impl TraceabilityMatrix {
                     matches!(severity, ReviewSeverity::P0 | ReviewSeverity::P1)
                 }
                 RequirementScope::P5GraphAiOptional => {
-                    p5_graph_ai_enabled
+                    plan.p5_graph_ai_enabled
                         && matches!(severity, ReviewSeverity::P0 | ReviewSeverity::P1)
                 }
                 RequirementScope::RegionalDrDependent => {
-                    topology_scope == DeploymentTopologyScope::RegionalDrRequired
+                    plan.topology_scope == DeploymentTopologyScope::RegionalDrRequired
                 }
             };
 
@@ -400,7 +420,9 @@ impl TraceabilityMatrix {
                                 .as_ref()
                                 .is_some_and(RegionalDrMeasurement::meets_objectives);
                         regional_dr_covered = dr_ok;
-                        if topology_scope == DeploymentTopologyScope::RegionalDrRequired && !dr_ok {
+                        if plan.topology_scope == DeploymentTopologyScope::RegionalDrRequired
+                            && !dr_ok
+                        {
                             block_reasons.push(ReadinessBlockReason::RegionalDrUnverified);
                         }
                     }
@@ -408,8 +430,7 @@ impl TraceabilityMatrix {
             }
         }
 
-        let manifest_sha256 =
-            self.manifest_sha256(topology_scope, p5_graph_ai_enabled, candidate_bundle);
+        let manifest_sha256 = self.manifest_sha256(plan);
         let mut by_role: BTreeMap<StakeholderRole, &StakeholderApproval> = BTreeMap::new();
         let mut seen_principals: BTreeSet<String> = BTreeSet::new();
 
@@ -451,9 +472,7 @@ impl TraceabilityMatrix {
         }
 
         ReleaseReadinessReport {
-            topology_scope,
-            p5_graph_ai_enabled,
-            candidate_bundle: candidate_bundle.clone(),
+            rollout_plan: plan.clone(),
             manifest_sha256,
             latest_evidence_epoch_ms,
             regional_dr_covered,
@@ -497,6 +516,60 @@ impl Default for GuardrailThresholds {
             min_canary_observation_ms: DEFAULT_MIN_CANARY_OBSERVATION_MS,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RolloutPlan {
+    pub target_sha256: String,
+    pub topology_scope: DeploymentTopologyScope,
+    pub p5_graph_ai_enabled: bool,
+    pub cells: BTreeSet<String>,
+    pub canary_cell: String,
+    pub candidate_bundle: SignedArtifactBundle,
+    pub rollback_bundle: SignedArtifactBundle,
+    pub thresholds: GuardrailThresholds,
+}
+
+impl RolloutPlan {
+    fn validate(&self) -> Result<(), RolloutPlanError> {
+        if !is_canonical_sha256(&self.target_sha256) {
+            return Err(RolloutPlanError::InvalidTargetDigest);
+        }
+        if !self.cells.contains(&self.canary_cell) || self.cells.iter().any(|cell| !valid_key(cell))
+        {
+            return Err(RolloutPlanError::InvalidCells);
+        }
+        if !self.candidate_bundle.is_valid() {
+            return Err(RolloutPlanError::InvalidCandidateBundle);
+        }
+        if !self.rollback_bundle.is_valid() {
+            return Err(RolloutPlanError::InvalidRollbackBundle);
+        }
+        if self.candidate_bundle.image_digest == self.rollback_bundle.image_digest {
+            return Err(RolloutPlanError::IdenticalCandidateAndRollbackDigest);
+        }
+        if self.thresholds.min_canary_observation_ms == 0 {
+            return Err(RolloutPlanError::InvalidCanaryObservationDuration);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Error)]
+pub enum RolloutPlanError {
+    #[error("rollout target must have a lowercase SHA-256 fingerprint")]
+    InvalidTargetDigest,
+    #[error("rollout cells must have valid IDs and include the designated canary cell")]
+    InvalidCells,
+    #[error("candidate artifact bundle is invalid")]
+    InvalidCandidateBundle,
+    #[error("rollback artifact bundle is invalid")]
+    InvalidRollbackBundle,
+    #[error("candidate image digest must differ from rollback image digest")]
+    IdenticalCandidateAndRollbackDigest,
+    #[error("minimum canary observation duration must be positive")]
+    InvalidCanaryObservationDuration,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -574,14 +647,10 @@ pub enum RolloutStage {
 pub enum P6RolloutError {
     #[error("release readiness check has unmet mandatory requirements")]
     ReadinessNotMet,
-    #[error("release readiness report is bound to a different candidate artifact bundle")]
-    CandidateBundleMismatch,
-    #[error("candidate or rollback artifact bundle is invalid")]
-    InvalidArtifactBundle,
-    #[error("candidate image digest must differ from rollback image digest")]
-    IdenticalCandidateAndRollbackDigest,
-    #[error("minimum canary observation duration must be positive")]
-    InvalidCanaryObservationDuration,
+    #[error("release readiness report is bound to a different rollout plan")]
+    RolloutPlanMismatch,
+    #[error("invalid rollout plan: {0}")]
+    InvalidPlan(#[from] RolloutPlanError),
     #[error("invalid rollout transition from current stage")]
     InvalidStageTransition,
     #[error(
@@ -610,34 +679,15 @@ pub enum P6RolloutError {
 }
 
 pub struct StagedRolloutController {
-    all_cells: BTreeSet<String>,
-    thresholds: GuardrailThresholds,
-    candidate_bundle: SignedArtifactBundle,
-    rollback_bundle: SignedArtifactBundle,
+    plan: RolloutPlan,
     stage: RolloutStage,
 }
 
 impl StagedRolloutController {
-    pub fn new(
-        all_cells: BTreeSet<String>,
-        thresholds: GuardrailThresholds,
-        candidate_bundle: SignedArtifactBundle,
-        rollback_bundle: SignedArtifactBundle,
-    ) -> Result<Self, P6RolloutError> {
-        if all_cells.is_empty() || !candidate_bundle.is_valid() || !rollback_bundle.is_valid() {
-            return Err(P6RolloutError::InvalidArtifactBundle);
-        }
-        if candidate_bundle.image_digest == rollback_bundle.image_digest {
-            return Err(P6RolloutError::IdenticalCandidateAndRollbackDigest);
-        }
-        if thresholds.min_canary_observation_ms == 0 {
-            return Err(P6RolloutError::InvalidCanaryObservationDuration);
-        }
+    pub fn new(plan: RolloutPlan) -> Result<Self, P6RolloutError> {
+        plan.validate()?;
         Ok(Self {
-            all_cells,
-            thresholds,
-            candidate_bundle,
-            rollback_bundle,
+            plan,
             stage: RolloutStage::Blocked,
         })
     }
@@ -649,34 +699,30 @@ impl StagedRolloutController {
     pub fn active_image_digest(&self) -> &str {
         match &self.stage {
             RolloutStage::Blocked | RolloutStage::HaltedAndRolledBack { .. } => {
-                &self.rollback_bundle.image_digest
+                &self.plan.rollback_bundle.image_digest
             }
             RolloutStage::CanarySingleCell { .. }
             | RolloutStage::ExpandedMultiCell { .. }
-            | RolloutStage::FullProduction { .. } => &self.candidate_bundle.image_digest,
+            | RolloutStage::FullProduction { .. } => &self.plan.candidate_bundle.image_digest,
         }
     }
 
     pub fn start_canary(
         &mut self,
         readiness: &ReleaseReadinessReport,
-        canary_cell: &str,
         started_at_epoch_ms: u64,
     ) -> Result<(), P6RolloutError> {
         if !readiness.is_ready() {
             return Err(P6RolloutError::ReadinessNotMet);
         }
-        if readiness.candidate_bundle != self.candidate_bundle {
-            return Err(P6RolloutError::CandidateBundleMismatch);
+        if readiness.rollout_plan() != &self.plan {
+            return Err(P6RolloutError::RolloutPlanMismatch);
         }
         if !matches!(self.stage, RolloutStage::Blocked) {
             return Err(P6RolloutError::InvalidStageTransition);
         }
-        if !self.all_cells.contains(canary_cell) {
-            return Err(P6RolloutError::UnknownCell(canary_cell.to_owned()));
-        }
         self.stage = RolloutStage::CanarySingleCell {
-            canary_cell: canary_cell.to_owned(),
+            canary_cell: self.plan.canary_cell.clone(),
             started_at_epoch_ms,
             observed_through_epoch_ms: started_at_epoch_ms,
             observed_healthy_ms: 0,
@@ -733,7 +779,7 @@ impl StagedRolloutController {
             };
             self.stage = RolloutStage::HaltedAndRolledBack {
                 breaches,
-                rolled_back_to_digest: self.rollback_bundle.image_digest.clone(),
+                rolled_back_to_digest: self.plan.rollback_bundle.image_digest.clone(),
                 fenced_cells,
             };
             return Ok(());
@@ -761,7 +807,7 @@ impl StagedRolloutController {
     }
 
     pub fn expand_cells(&mut self, next_cells: BTreeSet<String>) -> Result<(), P6RolloutError> {
-        if next_cells.is_empty() || !next_cells.is_subset(&self.all_cells) {
+        if next_cells.is_empty() || !next_cells.is_subset(&self.plan.cells) {
             return Err(P6RolloutError::InvalidStageTransition);
         }
         match &self.stage {
@@ -770,15 +816,15 @@ impl StagedRolloutController {
                 observed_healthy_ms,
                 ..
             } => {
-                if *observed_healthy_ms < self.thresholds.min_canary_observation_ms {
+                if *observed_healthy_ms < self.plan.thresholds.min_canary_observation_ms {
                     return Err(P6RolloutError::InsufficientCanaryObservation {
                         observed_ms: *observed_healthy_ms,
-                        required_ms: self.thresholds.min_canary_observation_ms,
+                        required_ms: self.plan.thresholds.min_canary_observation_ms,
                     });
                 }
                 let mut active_cells = BTreeSet::from([canary_cell.clone()]);
                 active_cells.extend(next_cells);
-                if active_cells.len() == self.all_cells.len() {
+                if active_cells.len() == self.plan.cells.len() {
                     self.stage = RolloutStage::FullProduction { active_cells };
                 } else {
                     self.stage = RolloutStage::ExpandedMultiCell { active_cells };
@@ -788,7 +834,7 @@ impl StagedRolloutController {
             RolloutStage::ExpandedMultiCell { active_cells } => {
                 let mut combined = active_cells.clone();
                 combined.extend(next_cells);
-                if combined.len() == self.all_cells.len() {
+                if combined.len() == self.plan.cells.len() {
                     self.stage = RolloutStage::FullProduction {
                         active_cells: combined,
                     };
@@ -805,25 +851,26 @@ impl StagedRolloutController {
 
     fn evaluate_sample(&self, sample: &CellTelemetrySample) -> Vec<GuardrailBreach> {
         let mut breaches = Vec::new();
-        if sample.ingress_p99_ms > self.thresholds.max_ingress_p99_ms {
+        let thresholds = &self.plan.thresholds;
+        if sample.ingress_p99_ms > thresholds.max_ingress_p99_ms {
             breaches.push(GuardrailBreach::IngressLatencyExceeded {
                 cell_id: sample.cell_id.clone(),
                 observed_ms: sample.ingress_p99_ms,
-                limit_ms: self.thresholds.max_ingress_p99_ms,
+                limit_ms: thresholds.max_ingress_p99_ms,
             });
         }
-        if sample.processing_p99_ms > self.thresholds.max_processing_p99_ms {
+        if sample.processing_p99_ms > thresholds.max_processing_p99_ms {
             breaches.push(GuardrailBreach::ProcessingLatencyExceeded {
                 cell_id: sample.cell_id.clone(),
                 observed_ms: sample.processing_p99_ms,
-                limit_ms: self.thresholds.max_processing_p99_ms,
+                limit_ms: thresholds.max_processing_p99_ms,
             });
         }
-        if sample.error_budget_burn_rate_milli > self.thresholds.max_error_budget_burn_rate_milli {
+        if sample.error_budget_burn_rate_milli > thresholds.max_error_budget_burn_rate_milli {
             breaches.push(GuardrailBreach::ErrorBudgetBurnExceeded {
                 cell_id: sample.cell_id.clone(),
                 observed_milli: sample.error_budget_burn_rate_milli,
-                limit_milli: self.thresholds.max_error_budget_burn_rate_milli,
+                limit_milli: thresholds.max_error_budget_burn_rate_milli,
             });
         }
         if sample.duplicate_business_effects > 0 {
@@ -881,6 +928,26 @@ mod tests {
             image_digest: format!("sha256:{}", sample_digest(image)),
             sbom_spdx_sha256: sample_digest(sbom),
             slsa_provenance_sha256: sample_digest(provenance),
+        }
+    }
+
+    fn sample_plan(
+        topology_scope: DeploymentTopologyScope,
+        p5_graph_ai_enabled: bool,
+    ) -> RolloutPlan {
+        RolloutPlan {
+            target_sha256: sample_digest(0x55),
+            topology_scope,
+            p5_graph_ai_enabled,
+            cells: BTreeSet::from([
+                "cell-je-01".to_owned(),
+                "cell-je-02".to_owned(),
+                "cell-je-03".to_owned(),
+            ]),
+            canary_cell: "cell-je-01".to_owned(),
+            candidate_bundle: sample_bundle(0x11, 0x22, 0x33),
+            rollback_bundle: sample_bundle(0x99, 0x88, 0x77),
+            thresholds: GuardrailThresholds::default(),
         }
     }
 
@@ -972,16 +1039,8 @@ mod tests {
         ]
     }
 
-    fn approvals_for(
-        matrix: &TraceabilityMatrix,
-        topology: DeploymentTopologyScope,
-        p5_enabled: bool,
-        candidate: &SignedArtifactBundle,
-    ) -> Vec<StakeholderApproval> {
-        valid_approvals(
-            &matrix.manifest_sha256(topology, p5_enabled, candidate),
-            1_700_000_010_000,
-        )
+    fn approvals_for(matrix: &TraceabilityMatrix, plan: &RolloutPlan) -> Vec<StakeholderApproval> {
+        valid_approvals(&matrix.manifest_sha256(plan), 1_700_000_010_000)
     }
 
     fn assert_manifest_mismatches(
@@ -992,37 +1051,28 @@ mod tests {
             .iter()
             .map(|approval| ReadinessBlockReason::ApprovalManifestMismatch {
                 role: approval.role,
-                expected_sha256: report.manifest_sha256.clone(),
+                expected_sha256: report.manifest_sha256().to_owned(),
                 actual_sha256: approval.manifest_sha256.clone(),
             })
             .collect();
-        assert_eq!(report.block_reasons, expected);
+        assert_eq!(report.block_reasons(), expected);
     }
 
     #[test]
     fn blocks_unmet_p0_p1_and_regional_dr_when_required_while_allowing_approved_single_region() {
         let matrix = populate_verified_matrix(false);
-        let candidate = sample_bundle(0x11, 0x22, 0x33);
-        let primary = DeploymentTopologyScope::SingleRegionPrimary;
-        let japan_east = DeploymentTopologyScope::SingleRegionJapanEast;
-        let regional = DeploymentTopologyScope::RegionalDrRequired;
+        let primary = sample_plan(DeploymentTopologyScope::SingleRegionPrimary, true);
+        let japan_east = sample_plan(DeploymentTopologyScope::SingleRegionJapanEast, true);
+        let regional = sample_plan(DeploymentTopologyScope::RegionalDrRequired, true);
 
         // Single-region primary scope (region-agnostic: US/EU/UK/APAC) and Japan East alias both pass when all P0/P1 (except R10) are verified
-        let primary_region_report = matrix.evaluate_release_readiness(
-            primary,
-            true,
-            &candidate,
-            &approvals_for(&matrix, primary, true, &candidate),
-        );
+        let primary_region_report =
+            matrix.evaluate_release_readiness(&primary, &approvals_for(&matrix, &primary));
         assert!(primary_region_report.is_ready());
         assert!(!primary_region_report.regional_dr_covered);
 
-        let single_region_report = matrix.evaluate_release_readiness(
-            japan_east,
-            true,
-            &candidate,
-            &approvals_for(&matrix, japan_east, true, &candidate),
-        );
+        let single_region_report =
+            matrix.evaluate_release_readiness(&japan_east, &approvals_for(&matrix, &japan_east));
         assert!(single_region_report.is_ready());
         assert!(!single_region_report.regional_dr_covered);
         assert_eq!(
@@ -1031,16 +1081,12 @@ mod tests {
         );
 
         // Regional-DR-required scope is strictly blocked because R10 is PendingExternalTarget
-        let regional_dr_report = matrix.evaluate_release_readiness(
-            regional,
-            true,
-            &candidate,
-            &approvals_for(&matrix, regional, true, &candidate),
-        );
+        let regional_dr_report =
+            matrix.evaluate_release_readiness(&regional, &approvals_for(&matrix, &regional));
         assert!(!regional_dr_report.is_ready());
         assert!(
             regional_dr_report
-                .block_reasons
+                .block_reasons()
                 .contains(&ReadinessBlockReason::RegionalDrUnverified)
         );
 
@@ -1055,13 +1101,11 @@ mod tests {
             regional_dr: None,
         });
         let blocked_report = incomplete_matrix.evaluate_release_readiness(
-            japan_east,
-            true,
-            &candidate,
-            &approvals_for(&incomplete_matrix, japan_east, true, &candidate),
+            &japan_east,
+            &approvals_for(&incomplete_matrix, &japan_east),
         );
         assert!(!blocked_report.is_ready());
-        assert!(blocked_report.block_reasons.contains(
+        assert!(blocked_report.block_reasons().contains(
             &ReadinessBlockReason::UnmetMandatoryRequirement {
                 requirement: ReviewRequirementId::R15WormRetentionAndLegalHold,
                 severity: ReviewSeverity::P0,
@@ -1070,38 +1114,55 @@ mod tests {
         ));
     }
 
+    fn assert_plan_replay_blocked(
+        approved: &RolloutPlan,
+        changed_plans: impl IntoIterator<Item = RolloutPlan>,
+    ) {
+        let matrix = populate_verified_matrix(true);
+        let approvals = approvals_for(&matrix, approved);
+        let ready_report = matrix.evaluate_release_readiness(approved, &approvals);
+        assert!(ready_report.is_ready());
+
+        for changed in changed_plans {
+            let report = matrix.evaluate_release_readiness(&changed, &approvals);
+            assert_manifest_mismatches(&report, &approvals);
+            let rollback_digest = changed.rollback_bundle.image_digest.clone();
+            let mut controller = StagedRolloutController::new(changed).unwrap();
+            assert_eq!(
+                controller.start_canary(&ready_report, CANARY_START_MS),
+                Err(P6RolloutError::RolloutPlanMismatch)
+            );
+            assert_eq!(controller.stage(), &RolloutStage::Blocked);
+            assert_eq!(controller.active_image_digest(), rollback_digest);
+        }
+    }
+
     #[test]
     fn rejects_approval_replay_across_topology_and_p5_scope() {
-        let matrix = populate_verified_matrix(true);
-        let candidate = sample_bundle(0x11, 0x22, 0x33);
-        let topology = DeploymentTopologyScope::SingleRegionPrimary;
-        let approvals = approvals_for(&matrix, topology, false, &candidate);
-        assert!(
-            matrix
-                .evaluate_release_readiness(topology, false, &candidate, &approvals)
-                .is_ready()
+        let plan = sample_plan(DeploymentTopologyScope::SingleRegionPrimary, false);
+        assert_plan_replay_blocked(
+            &plan,
+            [
+                RolloutPlan {
+                    topology_scope: DeploymentTopologyScope::SingleRegionJapanEast,
+                    ..plan.clone()
+                },
+                RolloutPlan {
+                    topology_scope: DeploymentTopologyScope::RegionalDrRequired,
+                    ..plan.clone()
+                },
+                RolloutPlan {
+                    p5_graph_ai_enabled: true,
+                    ..plan.clone()
+                },
+            ],
         );
-
-        for (changed_topology, p5_enabled) in [
-            (DeploymentTopologyScope::SingleRegionJapanEast, false),
-            (DeploymentTopologyScope::RegionalDrRequired, false),
-            (topology, true),
-        ] {
-            let report = matrix.evaluate_release_readiness(
-                changed_topology,
-                p5_enabled,
-                &candidate,
-                &approvals,
-            );
-            assert_manifest_mismatches(&report, &approvals);
-        }
     }
 
     #[test]
     fn rejects_approvals_for_changed_or_missing_regional_dr_measurements() {
         let matrix = populate_verified_matrix(true);
-        let candidate = sample_bundle(0x11, 0x22, 0x33);
-        let topology = DeploymentTopologyScope::RegionalDrRequired;
+        let plan = sample_plan(DeploymentTopologyScope::RegionalDrRequired, true);
         let r10 = matrix
             .get(ReviewRequirementId::R10RegionalDisasterRecovery)
             .unwrap();
@@ -1143,71 +1204,135 @@ mod tests {
                 regional_dr,
                 ..r10.clone()
             });
-            let approvals = approvals_for(&prior_matrix, topology, true, &candidate);
-            let report = matrix.evaluate_release_readiness(topology, true, &candidate, &approvals);
+            let approvals = approvals_for(&prior_matrix, &plan);
+            let report = matrix.evaluate_release_readiness(&plan, &approvals);
             assert!(report.regional_dr_covered);
             assert_manifest_mismatches(&report, &approvals);
         }
     }
 
     #[test]
-    fn rejects_approval_and_ready_report_replays_for_any_candidate_bundle_change() {
-        let matrix = populate_verified_matrix(true);
-        let approved_candidate = sample_bundle(0x11, 0x22, 0x33);
-        let rollback = sample_bundle(0x99, 0x88, 0x77);
-        let topology = DeploymentTopologyScope::SingleRegionPrimary;
-        let approvals = approvals_for(&matrix, topology, true, &approved_candidate);
-        let ready_report =
-            matrix.evaluate_release_readiness(topology, true, &approved_candidate, &approvals);
-        assert!(ready_report.is_ready());
-
-        for candidate in [
+    fn rejects_approval_and_report_replay_for_either_bundle() {
+        let plan = sample_plan(DeploymentTopologyScope::SingleRegionPrimary, true);
+        let candidate_changes = [
             sample_bundle(0x44, 0x22, 0x33),
             sample_bundle(0x11, 0x44, 0x33),
             sample_bundle(0x11, 0x22, 0x44),
-        ] {
-            let report = matrix.evaluate_release_readiness(topology, true, &candidate, &approvals);
-            assert_manifest_mismatches(&report, &approvals);
-
-            let mut controller = StagedRolloutController::new(
-                BTreeSet::from(["cell-je-01".to_owned()]),
-                GuardrailThresholds::default(),
-                candidate,
-                rollback.clone(),
-            )
-            .unwrap();
-            assert_eq!(
-                controller.start_canary(&ready_report, "cell-je-01", CANARY_START_MS),
-                Err(P6RolloutError::CandidateBundleMismatch)
-            );
-            assert_eq!(controller.stage(), &RolloutStage::Blocked);
-            assert_eq!(controller.active_image_digest(), rollback.image_digest);
-        }
+        ]
+        .map(|candidate_bundle| RolloutPlan {
+            candidate_bundle,
+            ..plan.clone()
+        });
+        let rollback_changes = [
+            sample_bundle(0x44, 0x88, 0x77),
+            sample_bundle(0x99, 0x44, 0x77),
+            sample_bundle(0x99, 0x88, 0x44),
+        ]
+        .map(|rollback_bundle| RolloutPlan {
+            rollback_bundle,
+            ..plan.clone()
+        });
+        assert_plan_replay_blocked(&plan, candidate_changes.into_iter().chain(rollback_changes));
     }
 
     #[test]
-    fn blocks_invalid_candidate_bundle_even_with_matching_approvals() {
+    fn rejects_approval_and_report_replay_after_target_cell_or_threshold_changes() {
+        let plan = sample_plan(DeploymentTopologyScope::SingleRegionPrimary, true);
+        let mut fewer_cells = plan.cells.clone();
+        fewer_cells.remove("cell-je-03");
+        let target_changes = [
+            RolloutPlan {
+                target_sha256: sample_digest(0x44),
+                ..plan.clone()
+            },
+            RolloutPlan {
+                cells: fewer_cells,
+                ..plan.clone()
+            },
+            RolloutPlan {
+                canary_cell: "cell-je-02".to_owned(),
+                ..plan.clone()
+            },
+        ];
+        let threshold_changes = [
+            GuardrailThresholds {
+                max_ingress_p99_ms: 501,
+                ..plan.thresholds.clone()
+            },
+            GuardrailThresholds {
+                max_processing_p99_ms: 5_001,
+                ..plan.thresholds.clone()
+            },
+            GuardrailThresholds {
+                max_error_budget_burn_rate_milli: 1_001,
+                ..plan.thresholds.clone()
+            },
+            GuardrailThresholds {
+                min_canary_observation_ms: 1,
+                ..plan.thresholds.clone()
+            },
+        ]
+        .map(|thresholds| RolloutPlan {
+            thresholds,
+            ..plan.clone()
+        });
+        assert_plan_replay_blocked(&plan, target_changes.into_iter().chain(threshold_changes));
+    }
+
+    #[test]
+    fn blocks_invalid_rollout_plans_even_with_matching_approvals() {
         let matrix = populate_verified_matrix(true);
-        let mut candidate = sample_bundle(0x11, 0x22, 0x33);
-        candidate.sbom_spdx_sha256 = "not-a-sha256".to_owned();
-        let topology = DeploymentTopologyScope::SingleRegionPrimary;
-        let approvals = approvals_for(&matrix, topology, true, &candidate);
-        let report = matrix.evaluate_release_readiness(topology, true, &candidate, &approvals);
-        assert_eq!(
-            report.block_reasons,
-            vec![ReadinessBlockReason::InvalidCandidateBundle]
-        );
+        let plan = sample_plan(DeploymentTopologyScope::SingleRegionPrimary, true);
+        let mut invalid_candidate = plan.clone();
+        invalid_candidate.candidate_bundle.sbom_spdx_sha256 = "not-a-sha256".to_owned();
+        let mut invalid_target = plan.clone();
+        invalid_target.target_sha256 = sample_digest(0xAA).to_uppercase();
+        let mut unknown_canary = plan.clone();
+        unknown_canary.canary_cell = "cell-not-in-plan".to_owned();
+        let mut invalid_cell = plan.clone();
+        invalid_cell.cells.insert(" bad cell ".to_owned());
+        let mut invalid_rollback = plan.clone();
+        invalid_rollback.rollback_bundle = invalid_candidate.candidate_bundle.clone();
+        let mut same_image = plan.clone();
+        same_image.rollback_bundle.image_digest = plan.candidate_bundle.image_digest.clone();
+        let mut no_observation = plan;
+        no_observation.thresholds.min_canary_observation_ms = 0;
+        for (invalid, error) in [
+            (invalid_candidate, RolloutPlanError::InvalidCandidateBundle),
+            (invalid_target, RolloutPlanError::InvalidTargetDigest),
+            (unknown_canary, RolloutPlanError::InvalidCells),
+            (invalid_cell, RolloutPlanError::InvalidCells),
+            (invalid_rollback, RolloutPlanError::InvalidRollbackBundle),
+            (
+                same_image,
+                RolloutPlanError::IdenticalCandidateAndRollbackDigest,
+            ),
+            (
+                no_observation,
+                RolloutPlanError::InvalidCanaryObservationDuration,
+            ),
+        ] {
+            let report =
+                matrix.evaluate_release_readiness(&invalid, &approvals_for(&matrix, &invalid));
+            assert_eq!(
+                report.block_reasons(),
+                &[ReadinessBlockReason::InvalidRolloutPlan(error)]
+            );
+            assert!(matches!(
+                StagedRolloutController::new(invalid),
+                Err(P6RolloutError::InvalidPlan(actual)) if actual == error
+            ));
+        }
     }
 
     #[test]
     fn approvals_must_be_strictly_later_than_the_latest_verified_evidence() {
         let matrix = populate_verified_matrix(true);
-        let candidate = sample_bundle(0x11, 0x22, 0x33);
-        let topology = DeploymentTopologyScope::RegionalDrRequired;
-        let unsigned_report = matrix.evaluate_release_readiness(topology, true, &candidate, &[]);
+        let plan = sample_plan(DeploymentTopologyScope::RegionalDrRequired, true);
+        let unsigned_report = matrix.evaluate_release_readiness(&plan, &[]);
         let latest = unsigned_report.latest_evidence_epoch_ms;
-        let mut approvals = valid_approvals(&unsigned_report.manifest_sha256, latest);
-        let report = matrix.evaluate_release_readiness(topology, true, &candidate, &approvals);
+        let mut approvals = valid_approvals(unsigned_report.manifest_sha256(), latest);
+        let report = matrix.evaluate_release_readiness(&plan, &approvals);
         let expected: Vec<_> = approvals
             .iter()
             .map(|approval| ReadinessBlockReason::ApprovalPredatesEvidence {
@@ -1216,14 +1341,14 @@ mod tests {
                 latest_evidence_epoch_ms: latest,
             })
             .collect();
-        assert_eq!(report.block_reasons, expected);
+        assert_eq!(report.block_reasons(), expected);
 
         for approval in &mut approvals {
             approval.approved_at_epoch_ms += 1;
         }
         assert!(
             matrix
-                .evaluate_release_readiness(topology, true, &candidate, &approvals)
+                .evaluate_release_readiness(&plan, &approvals)
                 .is_ready()
         );
     }
@@ -1245,35 +1370,13 @@ mod tests {
 
     #[test]
     fn rejects_invalid_windows_and_requires_new_contiguous_coverage_after_gap() {
-        let candidate = sample_bundle(0x11, 0x22, 0x33);
-        let rollback = sample_bundle(0x99, 0x88, 0x77);
-        let topology = DeploymentTopologyScope::SingleRegionPrimary;
+        let plan = sample_plan(DeploymentTopologyScope::SingleRegionPrimary, false);
         let matrix = populate_verified_matrix(false);
-        let approvals = approvals_for(&matrix, topology, false, &candidate);
-        let readiness = matrix.evaluate_release_readiness(topology, false, &candidate, &approvals);
+        let readiness = matrix.evaluate_release_readiness(&plan, &approvals_for(&matrix, &plan));
         let additional_cells = BTreeSet::from(["cell-je-02".to_owned()]);
-        let all_cells = BTreeSet::from(["cell-je-01".to_owned(), "cell-je-02".to_owned()]);
-        assert!(matches!(
-            StagedRolloutController::new(
-                all_cells.clone(),
-                GuardrailThresholds {
-                    min_canary_observation_ms: 0,
-                    ..GuardrailThresholds::default()
-                },
-                candidate.clone(),
-                rollback.clone(),
-            ),
-            Err(P6RolloutError::InvalidCanaryObservationDuration)
-        ));
-        let mut controller = StagedRolloutController::new(
-            all_cells,
-            GuardrailThresholds::default(),
-            candidate,
-            rollback,
-        )
-        .expect("valid controller");
+        let mut controller = StagedRolloutController::new(plan).expect("valid controller");
         controller
-            .start_canary(&readiness, "cell-je-01", CANARY_START_MS)
+            .start_canary(&readiness, CANARY_START_MS)
             .expect("canary starts");
 
         let first = healthy_window("cell-je-01", 0, 1_800_000);
@@ -1336,26 +1439,14 @@ mod tests {
     #[test]
     fn enforces_staged_single_cell_canary_promotion_and_auto_rollback_on_threshold_breach() {
         let matrix = populate_verified_matrix(true);
-        let candidate = sample_bundle(0x11, 0x22, 0x33);
-        let rollback = sample_bundle(0x99, 0x88, 0x77);
-        let topology = DeploymentTopologyScope::RegionalDrRequired;
-        let approvals = approvals_for(&matrix, topology, true, &candidate);
-        let readiness = matrix.evaluate_release_readiness(topology, true, &candidate, &approvals);
+        let plan = sample_plan(DeploymentTopologyScope::RegionalDrRequired, true);
+        let readiness = matrix.evaluate_release_readiness(&plan, &approvals_for(&matrix, &plan));
         assert!(readiness.is_ready());
         assert!(readiness.regional_dr_covered);
 
-        let all_cells = BTreeSet::from([
-            "cell-je-01".to_owned(),
-            "cell-je-02".to_owned(),
-            "cell-je-03".to_owned(),
-        ]);
-        let mut controller = StagedRolloutController::new(
-            all_cells,
-            GuardrailThresholds::default(),
-            candidate.clone(),
-            rollback.clone(),
-        )
-        .expect("valid controller");
+        let candidate_digest = plan.candidate_bundle.image_digest.clone();
+        let rollback_digest = plan.rollback_bundle.image_digest.clone();
+        let mut controller = StagedRolloutController::new(plan).expect("valid controller");
 
         // Cannot expand cells before starting canary
         assert_eq!(
@@ -1372,9 +1463,9 @@ mod tests {
         );
 
         controller
-            .start_canary(&readiness, "cell-je-01", CANARY_START_MS)
+            .start_canary(&readiness, CANARY_START_MS)
             .expect("canary starts");
-        assert_eq!(controller.active_image_digest(), candidate.image_digest);
+        assert_eq!(controller.active_image_digest(), candidate_digest);
         assert_eq!(
             controller.ingest_telemetry(&breach, breach.window_end_epoch_ms),
             Err(P6RolloutError::UnknownCell(breach.cell_id.clone()))
@@ -1418,14 +1509,14 @@ mod tests {
             .ingest_telemetry(&breach, breach.window_end_epoch_ms)
             .expect("breach handled");
 
-        assert_eq!(controller.active_image_digest(), rollback.image_digest);
+        assert_eq!(controller.active_image_digest(), rollback_digest);
         match controller.stage() {
             RolloutStage::HaltedAndRolledBack {
                 breaches,
                 rolled_back_to_digest,
                 fenced_cells,
             } => {
-                assert_eq!(rolled_back_to_digest, &rollback.image_digest);
+                assert_eq!(rolled_back_to_digest, &rollback_digest);
                 assert_eq!(fenced_cells.len(), 2);
                 assert_eq!(breaches.len(), 3);
             }
