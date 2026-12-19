@@ -196,10 +196,12 @@ def run(mode: str, output: Path, base: str) -> int:
         check("supply_chain", ["cargo", "deny", "--locked", "check"])
         check("typecheck", ["pyright", "quality"])
         check("rust_no_default_features", ["cargo", "test", "--locked", "--no-default-features"])
+        # Resolve build output inside each mutation copy, even with a shared caller cache.
+        mutation_env = {**os.environ, "CARGO_TARGET_DIR": "target", "CARGO_BUILD_BUILD_DIR": "target"}
         check("mutation", ["cargo", "mutants", "--cargo-arg=--locked",
                            "--cargo-test-arg=--test", "--cargo-test-arg=property_invariants",
                            "--file", "src/p4_protocol.rs", "--re", MUTATION_TARGET,
-                           "--jobs", "2", "--output", str(output)])
+                           "--jobs", "2", "--output", str(output)], environment=mutation_env)
 
         env = os.environ.copy()
         if "LEAN_BIN" not in env and shutil.which("elan"):
