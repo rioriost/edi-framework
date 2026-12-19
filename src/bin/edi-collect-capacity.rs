@@ -2,10 +2,12 @@ use edi_local::{
     capacity_trace::{CapacityRun, IngressPhases, OfferHttpTiming, WorkerApply},
     domain::valid_key,
     p4_protocol::{
-        CapacityBenchmarkObservation, evaluate_capacity_benchmark, validate_capacity_benchmark_plan,
+        CapacityBenchmarkObservation, CapacityBenchmarkResult, evaluate_capacity_benchmark,
+        validate_capacity_benchmark_plan,
     },
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     env,
@@ -24,6 +26,73 @@ enum Report {
     Observation,
     QueueSamples,
     Qualification,
+}
+
+#[derive(Serialize)]
+struct QualificationReport<'a> {
+    #[serde(flatten)]
+    result: CapacityBenchmarkResult,
+    run_id: &'a str,
+    plan_sha256: &'a str,
+    window_start_unix_us: u64,
+    window_end_unix_us: u64,
+    completed_by_cell: BTreeMap<String, u64>,
+    log_sha256: LogDigests,
+}
+
+impl<'a> QualificationReport<'a> {
+    fn checked(
+        run: &'a CapacityRun,
+        plan_sha256: &'a str,
+        observation: CapacityBenchmarkObservation,
+        log_sha256: LogDigests,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Ok(Self {
+            result: evaluate_capacity_benchmark(&observation)?,
+            run_id: &run.run_id,
+            plan_sha256,
+            window_start_unix_us: run.start_unix_us,
+            window_end_unix_us: run.validate()?,
+            completed_by_cell: observation.completed_by_cell,
+            log_sha256,
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct LogDigests {
+    offers: String,
+    receipts: String,
+    commits: String,
+}
+
+struct HashedLog<R> {
+    input: R,
+    sha256: Sha256,
+}
+
+impl<R> HashedLog<R> {
+    fn buffered(input: R) -> BufReader<Self>
+    where
+        R: Read,
+    {
+        BufReader::new(Self {
+            input,
+            sha256: Sha256::new(),
+        })
+    }
+
+    fn finish(self) -> String {
+        format!("{:x}", self.sha256.finalize())
+    }
+}
+
+impl<R: Read> Read for HashedLog<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let count = self.input.read(bytes)?;
+        self.sha256.update(&bytes[..count]);
+        Ok(count)
+    }
 }
 
 struct DriverProgress<'a> {
@@ -401,6 +470,27 @@ fn collect(
     Ok((observation, queue.map(|sampler| sampler.report(run))))
 }
 
+fn collect_hashed(
+    run: &CapacityRun,
+    offers: impl Read,
+    receipts: impl Read,
+    commits: impl Read,
+) -> io::Result<(CapacityBenchmarkObservation, LogDigests)> {
+    let mut offers = HashedLog::buffered(offers);
+    let mut receipts = HashedLog::buffered(receipts);
+    let mut commits = HashedLog::buffered(commits);
+    // Successful reconciliation reads all three streams to EOF.
+    let (observation, _) = collect(run, &mut offers, &mut receipts, &mut commits, false)?;
+    Ok((
+        observation,
+        LogDigests {
+            offers: offers.into_inner().finish(),
+            receipts: receipts.into_inner().finish(),
+            commits: commits.into_inner().finish(),
+        },
+    ))
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let (report, paths) = match args.as_slice() {
@@ -417,23 +507,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let [manifest, offers, receipts, commits] = paths else {
         return Err(USAGE.into());
     };
-    let buf = |path| File::open(path).map(BufReader::new);
     let run = CapacityRun::read_pinned(Path::new(manifest))?;
-    let (observation, queue) = collect(
-        &run,
-        buf(offers)?,
-        buf(receipts)?,
-        buf(commits)?,
-        matches!(report, Report::QueueSamples),
-    )?;
+    let (offers, receipts, commits) = (
+        File::open(offers)?,
+        File::open(receipts)?,
+        File::open(commits)?,
+    );
     let mut stdout = io::stdout().lock();
     if matches!(report, Report::Qualification) {
-        let result = evaluate_capacity_benchmark(&observation)?;
-        serde_json::to_writer(&mut stdout, &result)?;
-    } else if let Some(queue) = queue {
-        serde_json::to_writer(&mut stdout, &queue)?;
+        let plan_sha256 = env::var("EDI_R12_PLAN_SHA256")?;
+        let (observation, log_sha256) = collect_hashed(&run, offers, receipts, commits)?;
+        let verdict = QualificationReport::checked(&run, &plan_sha256, observation, log_sha256)?;
+        serde_json::to_writer(&mut stdout, &verdict)?;
     } else {
-        serde_json::to_writer(&mut stdout, &observation)?;
+        let (observation, queue) = collect(
+            &run,
+            BufReader::new(offers),
+            BufReader::new(receipts),
+            BufReader::new(commits),
+            matches!(report, Report::QueueSamples),
+        )?;
+        if let Some(queue) = queue {
+            serde_json::to_writer(&mut stdout, &queue)?;
+        } else {
+            serde_json::to_writer(&mut stdout, &observation)?;
+        }
     }
     writeln!(stdout)?;
     Ok(())
@@ -452,7 +550,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use edi_local::{Tenant, capacity_trace::CapacityDriverPlan};
+    use edi_local::{Tenant, capacity_trace::CapacityDriverPlan, p4_protocol::compute_mic_sha256};
     use serde_json::{Value, json};
     use std::io::Cursor;
 
@@ -502,6 +600,83 @@ mod tests {
             lines.push(b'\n');
         }
         Cursor::new(lines)
+    }
+
+    #[test]
+    fn qualification_report_cannot_be_confused_with_diagnostic_output() {
+        let mut run = run_manifest(3_600, 1_000);
+        run.drivers.push(CapacityDriverPlan {
+            driver_id: "other".into(),
+            tenant: Tenant::B,
+            cell: "cell-b".into(),
+            rate_per_second: 1_000,
+        });
+        let count = 7_200_000;
+        let by_cell = BTreeMap::from([("cell-a".into(), count / 2), ("cell-b".into(), count / 2)]);
+        let observation = CapacityBenchmarkObservation {
+            offered_per_second: vec![2_000; 3_600],
+            payload_bytes: BTreeMap::from([(20_480, count)]),
+            ingress_ms: BTreeMap::from([(34, count)]),
+            processing_ms: BTreeMap::from([(217, count)]),
+            completed_by_cell: by_cell,
+        };
+        let diagnostic =
+            serde_json::to_value(evaluate_capacity_benchmark(&observation).unwrap()).unwrap();
+        let plan_sha256 = "a".repeat(64);
+        let report = serde_json::to_value(
+            QualificationReport::checked(
+                &run,
+                &plan_sha256,
+                observation,
+                LogDigests {
+                    offers: "b".repeat(64),
+                    receipts: "c".repeat(64),
+                    commits: "d".repeat(64),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_ne!(report, diagnostic);
+        for (field, result) in diagnostic.as_object().unwrap() {
+            assert_eq!(&report[field], result);
+        }
+        assert_eq!(report["run_id"], run.run_id);
+        assert_eq!(report["plan_sha256"], plan_sha256);
+        assert_eq!(report["window_start_unix_us"], START);
+        assert_eq!(report["window_end_unix_us"], START + 3_600 * SECOND_US);
+        assert_eq!(
+            report["completed_by_cell"],
+            json!({"cell-a":count/2,"cell-b":count/2})
+        );
+        assert_eq!(
+            report["log_sha256"],
+            json!({"offers":"b".repeat(64),"receipts":"c".repeat(64),"commits":"d".repeat(64)})
+        );
+    }
+
+    #[test]
+    fn qualification_hashes_exact_bytes_of_reconciled_logs() {
+        let [offers, receipts, commits] = trace(FIRST, 0).map(|row| stream(&[row]).into_inner());
+        let run = run_manifest(1, 1);
+        let (observation, hashes) =
+            collect_hashed(&run, &offers[..], &receipts[..], &commits[..]).unwrap();
+        assert_eq!(hashes.offers, compute_mic_sha256(&offers));
+        assert_eq!(hashes.receipts, compute_mic_sha256(&receipts));
+        assert_eq!(hashes.commits, compute_mic_sha256(&commits));
+
+        let mut rewritten = offers;
+        rewritten.insert(0, b' ');
+        let (same_observation, changed) =
+            collect_hashed(&run, &rewritten[..], &receipts[..], &commits[..]).unwrap();
+        assert_eq!(
+            same_observation.offered_per_second,
+            observation.offered_per_second
+        );
+        assert_ne!(changed.offers, hashes.offers);
+        assert_eq!(changed.receipts, hashes.receipts);
+        assert_eq!(changed.commits, hashes.commits);
+        assert!(collect_hashed(&run, &rewritten[..], &receipts[..], &[][..]).is_err());
     }
 
     #[test]
