@@ -18,7 +18,7 @@
 1. **厳格な EDI トランザクション不変条件（`INV-01`〜`INV-08`）の強制**
    - **原本先行保存（Raw-before-ACK）**: 設定済みの原本ストアへの保存と PostgreSQL の受領コミット後に、HTTPS `202` または AS2 の肯定受領を返します。ローカルの AS2 署名器はコミット後に CMS 署名付き同期 MDN を生成します。
    - **二重効果ゼロ・無断再送ゼロ**: 並行ワーカー、ブローカー再配信、プロセス強制終了（SIGKILL）時でも業務効果を 1 回に制限し、非冪等な外部送信先への結果不明（`UNKNOWN`）な自動再送を禁止します。
-   - **形式手法による裏付け**: Lean 4 のオラクルと PostgreSQL 17 トレースの照合、および TLA+/TLC による有界の安全性・進行性検査を実行します。
+   - **形式手法による裏付け**: リリース判定では、全 8 不変条件について Lean 4 モデルの証明と、Rust または Rust/PostgreSQL 17 の実装照合を必須にします。TLA+/TLC では有界の安全性と進行性を別途検査します。対象は不変条件であり、実装の全経路を証明するものではありません。
 2. **選択可能な 2 つのテナント分離モデル**
    - **`shared_rls`（既定）**: 共有 DB 上で PostgreSQL の `ENABLE` / `FORCE ROW LEVEL SECURITY` と非管理者ロールによりテナントを分離。
    - **`database_per_tenant`（Deployment Stamp）**: テナントごとに専用 DB・専用 Entra Managed Identity・専用 Blob コンテナを割り当てる高保証分離モデル（`deployments/database-per-tenant/`）。

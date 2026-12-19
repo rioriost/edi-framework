@@ -45,18 +45,20 @@ flowchart LR
 
 ## 1.2 Eight Enforced System Invariants (`INV-01`–`INV-08`)
 
-Every cell deployment, tenant migration, and recovery operation is governed by eight non-negotiable invariants enforced across SQL constraints, the Rust type system, and formal specifications (`spec/lean/`, `spec/tla/`):
+The IDs below follow the [canonical design](../../horizondb-edi-design.md) and the [release traceability inventory](../../../quality/invariants-traceability.json):
 
 | ID | Invariant | Operational Meaning |
 |---|---|---|
-| **INV-01** | **Raw-Before-ACK Persistence** | No receipt ACK (HTTPS `202` or AS2 MDN) is ever emitted until the exact wire bytes are durably committed to both the Raw Store (Blob) and the database receipt ledger. |
-| **INV-02** | **Idempotent Receipt & Tamper Quarantine** | Re-sending the same `(tenant_id, agreement_id, message_key)` with an identical SHA-256 returns the original receipt idempotently; a differing SHA-256 is isolated as `Quarantined` and blocked from business execution. |
-| **INV-03** | **Exactly-Once Business Effect** | Even under concurrent workers, broker redelivery, or abrupt process termination (`SIGKILL`), a message commits its business order state at most once. |
-| **INV-04** | **No Automatic Resend on `UNKNOWN` Egress** | If a network drop or worker crash leaves an outbound partner delivery in an uncertain (`InFlight` / `Unknown`) state, automatic retry is strictly forbidden for non-idempotent partners until 4-system reconciliation or explicit operator authorization completes. |
-| **INV-05** | **Strict Multi-Tenant Isolation** | In addition to authenticated server-side tenant resolution (ignoring unauthenticated client hints), database boundaries (`FORCE ROW LEVEL SECURITY` or dedicated per-tenant database ACLs) block cross-tenant access. |
+| **INV-01** | **Tenant Authorization** | Ungranted tenants cannot read or apply effects. Resolve tenants from authenticated identities and enforce database boundaries with `FORCE ROW LEVEL SECURITY` or dedicated tenant database ACLs. |
+| **INV-02** | **At-Most-Once Business Effect** | A logical message or business key cannot produce a second committed effect, even under replay or concurrent workers. |
+| **INV-03** | **Atomic Effect, Outbox, and Audit** | The business effect, outbox, and audit records commit together; rollback does not leave a partial bundle. |
+| **INV-04** | **Live Fences and Legal Transitions** | Stale or expired claims cannot apply. `UNKNOWN` does not automatically restart a non-idempotent delivery. |
+| **INV-05** | **Exact Quantity and Amount Mapping** | Order mapping preserves accepted quantities and calculates amounts exactly within the documented bounds. |
 | **INV-06** | **Ledger-Subordinate Supply Chain Graph & Instant Grant Revocation** | Graph projections are built strictly in-order (contiguous watermark) from committed ledger events, and revoking a cross-company data-sharing grant immediately blocks traversal across company boundaries (`src/p5_graph_ai.rs`). |
 | **INV-07** | **Advisory, Fail-Open AI Governance Boundary** | AI enrichment is decoupled from core EDI transactions (AI outages or timeouts fail open without delaying orders). Candidate AI claims require human reviewer CAS sign-off, and Copilot tools are strictly read-only (`src/p5_graph_ai.rs`). |
-| **INV-08** | **Zero Audit Gaps & Zero Secret Leakage** | All receipt, apply, dispatch, and quarantine events are exported to immutable WORM storage with cryptographic checkpoints and never expose raw credentials, tokens, or unapproved payloads. |
+| **INV-08** | **Progress or an Explicit Outcome** | Delivery reaches a terminal or explicit manual state under the documented progress assumptions. An uncertain outcome enters reconciliation, not an automatic resend. |
+
+Raw-before-ACK persistence, hash-conflict quarantine, and immutable audit export without credentials remain separate controls. Configure and verify their deployment-specific parts on the actual target.
 
 ---
 

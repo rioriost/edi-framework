@@ -1,13 +1,14 @@
 {
-  "schema_version": "2.0",
+  "schema_version": "2.1",
   "design": "docs/horizondb-edi-design.md",
   "invariants": [
     {
       "id": "INV-01",
       "title": "Tenant authorization",
       "formal_specs": ["spec/lean/LocalLedger.lean", "spec/tla/LocalEdi.tla"],
+      "lean_proofs": ["LocalLedger.put_preserves_other_tenant", "LocalLedger.foreign_consume_preserves_state"],
       "rust_implementations": ["src/tenancy.rs", "src/pipeline.rs", "src/p5_graph_ai.rs", "src/bin/edi_local_gateway/as2.rs"],
-      "test_cases": ["tests/local_edi.rs::two_tenants_share_keys_without_sharing_effects_or_acknowledgments", "tests/local_edi/https.rs::verified_https_as2_signs_only_committed_receipts_for_the_configured_partner", "tests/local_edi/ledger_trace.rs::lean_delivery_trace_matches_postgres"],
+      "test_cases": ["tests/local_edi.rs::two_tenants_share_keys_without_sharing_effects_or_acknowledgments", "tests/local_edi/https.rs::verified_https_as2_signs_only_committed_receipts_for_the_configured_partner", "tests/local_edi/ledger_trace.rs::lean_ledger_trace_matches_postgres", "tests/local_edi/ledger_trace.rs::lean_delivery_trace_matches_postgres"],
       "sql_and_verifiers": ["db/migrations/_0001_edi_schema.sql"],
       "evidence_gates": ["lean_proofs", "postgres_trace", "postgres_tenancy", "tlc_safety"]
     },
@@ -15,6 +16,7 @@
       "id": "INV-02",
       "title": "At most one business effect per logical message and business key",
       "formal_specs": ["spec/lean/LocalLedger.lean", "spec/tla/LocalEdi.tla"],
+      "lean_proofs": ["LocalLedger.duplicate_receive_preserves_state", "LocalLedger.occupied_business_key_rejects_apply"],
       "rust_implementations": ["src/pipeline.rs"],
       "test_cases": ["tests/local_edi.rs::concurrent_workers_commit_one_order_and_authorize_one_send", "tests/local_edi.rs::durable_receipt_is_deduplicated_and_conflicting_bytes_are_quarantined", "tests/local_edi/ledger_trace.rs::lean_ledger_trace_matches_postgres"],
       "sql_and_verifiers": ["db/migrations/_0001_edi_schema.sql"],
@@ -24,8 +26,9 @@
       "id": "INV-03",
       "title": "Atomic business effect, outbox and audit",
       "formal_specs": ["spec/lean/LocalLedger.lean", "spec/tla/LocalEdi.tla"],
+      "lean_proofs": ["LocalLedger.live_apply_commits_bundle", "LocalLedger.abort_apply_preserves_state", "LocalLedger.offer_requires_applied"],
       "rust_implementations": ["src/pipeline.rs"],
-      "test_cases": ["tests/local_edi.rs::apply_rolls_back_atomically_and_a_replaced_claim_cannot_commit", "tests/local_edi/recovery.rs::sigkill_before_and_after_business_commit_is_recoverable", "tests/local_edi/ledger_trace.rs::lean_delivery_trace_matches_postgres"],
+      "test_cases": ["tests/local_edi.rs::apply_rolls_back_atomically_and_a_replaced_claim_cannot_commit", "tests/local_edi/recovery.rs::sigkill_before_and_after_business_commit_is_recoverable", "tests/local_edi/ledger_trace.rs::lean_ledger_trace_matches_postgres", "tests/local_edi/ledger_trace.rs::lean_delivery_trace_matches_postgres"],
       "sql_and_verifiers": ["db/migrations/_0001_edi_schema.sql"],
       "evidence_gates": ["lean_proofs", "postgres_trace", "tlc_safety"]
     },
@@ -33,8 +36,9 @@
       "id": "INV-04",
       "title": "Live fences and legal state transitions",
       "formal_specs": ["spec/lean/LocalLedger.lean", "spec/tla/LocalEdi.tla"],
+      "lean_proofs": ["LocalLedger.no_live_fence_rejects_apply", "LocalLedger.unknown_delivery_cannot_restart"],
       "rust_implementations": ["src/p4_protocol.rs", "src/pipeline.rs"],
-      "test_cases": ["tests/local_edi/ledger_trace.rs::lean_delivery_trace_matches_postgres", "tests/property/mod.rs::mutation_guard_cell_migration_invalidates_offline_cache_and_enforces_dual_fences"],
+      "test_cases": ["tests/local_edi/ledger_trace.rs::lean_ledger_trace_matches_postgres", "tests/local_edi/ledger_trace.rs::lean_delivery_trace_matches_postgres", "tests/property/mod.rs::mutation_guard_cell_migration_invalidates_offline_cache_and_enforces_dual_fences"],
       "sql_and_verifiers": ["db/migrations/_0001_edi_schema.sql"],
       "evidence_gates": ["rust_tests", "postgres_trace", "postgres_recovery", "lean_proofs", "tlc_safety"]
     },
@@ -42,6 +46,7 @@
       "id": "INV-05",
       "title": "Exact quantity and amount mapping",
       "formal_specs": ["spec/lean/LocalOrder.lean"],
+      "lean_proofs": ["LocalOrder.amountOracle_eq_some_iff", "LocalOrder.amountOracle_total_bounds"],
       "rust_implementations": ["src/domain.rs", "src/p4_protocol.rs"],
       "test_cases": ["tests/local_edi.rs::lean_oracle_matches_rust_and_postgres", "tests/property/mod.rs::property_roundtrip_canonical_json_edifact_and_x12_850_across_generated_orders"],
       "sql_and_verifiers": ["db/migrations/_0001_edi_schema.sql"],
@@ -50,29 +55,32 @@
     {
       "id": "INV-06",
       "title": "Authorized graph provenance and current version",
-      "formal_specs": [],
+      "formal_specs": ["spec/lean/LocalGovernance.lean"],
+      "lean_proofs": ["LocalGovernance.projection_applies_iff", "LocalGovernance.projection_retains_or_installs_provenance", "LocalGovernance.revoked_foreign_denied", "LocalGovernance.tombstoned_denied"],
       "rust_implementations": ["src/p5_graph_ai.rs"],
-      "test_cases": ["src/p5_graph_ai.rs::enforces_grant_scoped_traversal_and_instant_revocation_for_inv06", "tests/property/mod.rs::mutation_guard_p5_graph_and_ai_governance_invariants_inv06_and_inv07"],
+      "test_cases": ["src/p5_graph_ai.rs::enforces_grant_scoped_traversal_and_instant_revocation_for_inv06", "tests/property/mod.rs::mutation_guard_p5_graph_and_ai_governance_invariants_inv06_and_inv07", "tests/local_edi/governance_trace.rs::lean_graph_trace_matches_rust"],
       "sql_and_verifiers": [],
-      "evidence_gates": ["rust_tests"]
+      "evidence_gates": ["rust_tests", "lean_proofs", "postgres_trace"]
     },
     {
       "id": "INV-07",
       "title": "AI cannot commit business effects or bypass approval",
-      "formal_specs": [],
+      "formal_specs": ["spec/lean/LocalGovernance.lean"],
+      "lean_proofs": ["LocalGovernance.approval_changes_version_iff", "LocalGovernance.copilot_writes_denied", "LocalGovernance.unavailable_advisory_skips"],
       "rust_implementations": ["src/p5_graph_ai.rs"],
-      "test_cases": ["src/p5_graph_ai.rs::enforces_inv07_ai_advisory_fail_open_tenant_prefilter_and_approval_cas", "tests/local_edi.rs::p4_as2_edifact_and_p5_graph_ai_pipeline_integrates_with_postgres_ledger"],
+      "test_cases": ["src/p5_graph_ai.rs::enforces_inv07_ai_advisory_fail_open_tenant_prefilter_and_approval_cas", "tests/local_edi.rs::p4_as2_edifact_and_p5_graph_ai_pipeline_integrates_with_postgres_ledger", "tests/local_edi/governance_trace.rs::lean_ai_trace_matches_rust"],
       "sql_and_verifiers": [],
-      "evidence_gates": ["rust_tests", "postgres_trace"]
+      "evidence_gates": ["rust_tests", "lean_proofs", "postgres_trace"]
     },
     {
       "id": "INV-08",
       "title": "Eventual progress or explicit terminal/manual outcome",
-      "formal_specs": ["spec/tla/LocalEdiProgress.tla", "spec/tla/LocalEdiProgress.cfg", "spec/tla/LocalEdiNoSettlement.cfg"],
+      "formal_specs": ["spec/lean/LocalLedger.lean", "spec/tla/LocalEdiProgress.tla", "spec/tla/LocalEdiProgress.cfg", "spec/tla/LocalEdiNoSettlement.cfg"],
+      "lean_proofs": ["LocalLedger.queued_delivery_settles", "LocalLedger.interrupted_sender_reaches_manual"],
       "rust_implementations": ["src/pipeline.rs", "src/bin/edi-p2-dispatch.rs"],
       "test_cases": ["tests/local_edi/ledger_trace.rs::lean_delivery_trace_matches_postgres", "tests/local_edi/delivery_faults.rs::connection_loss_after_payload_is_not_requeued"],
       "sql_and_verifiers": [],
-      "evidence_gates": ["postgres_trace", "tlc_liveness", "tlc_no_settlement"]
+      "evidence_gates": ["lean_proofs", "postgres_trace", "tlc_liveness", "tlc_no_settlement"]
     }
   ],
   "requirements": [

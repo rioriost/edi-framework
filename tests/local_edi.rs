@@ -17,6 +17,8 @@ mod cloud_boundaries;
 #[cfg(feature = "partner-https")]
 #[path = "local_edi/durable_routing.rs"]
 mod durable_routing;
+#[path = "local_edi/governance_trace.rs"]
+mod governance_trace;
 #[path = "local_edi/https.rs"]
 mod https;
 #[path = "local_edi/ledger_trace.rs"]

@@ -214,11 +214,11 @@ Pass the candidate's actual activation time for the canary cell to `start_canary
 
 ### Lean proof and implementation gate
 
-The pinned Lean toolchain checks the required theorem statements for exact order totals, duplicate receipts, foreign consumption, outbox visibility before apply, stale fences, and unknown-outcome resend suppression. The kernel check rejects incomplete proofs and any axiom dependency in the required theorems.
+All eight canonical invariants (`INV-01`–`INV-08`) require both Lean model proofs and executed implementation comparisons. The [traceability inventory](../../../quality/invariants-traceability.json) names the exact theorems and tests for each ID. The pinned Lean toolchain checks the required theorem types and rejects incomplete proofs or any axiom dependency.
 
-Nightly release evidence must also show that each named conformance test ran against the actual Rust implementation and a disposable PostgreSQL 17 database created with the repository migrations. It requires at least 111 order vectors with both persisted acceptances and rejections, 116 ledger transitions and 202 delivery transitions. A successful command with missing, too small, skipped or duplicated evidence is rejected both when running the quality gates and when verifying the saved release evidence. Keep the Lean model and the implementation tests aligned when these behaviors change.
+Nightly evidence must include five passing comparisons: at least 111 order vectors (persisted acceptances and rejections), 116 ledger transitions, and 202 delivery transitions against Rust and PostgreSQL 17 with the repository migrations; plus 44 graph and 70 AI policy vectors against the Rust APIs. Both the runner and the saved-evidence verifier reject missing, skipped, undersized, or repeated evidence, even if the command reports success.
 
-The theorems prove properties of the models. The executed cases compare those models against the implementation; they are not exhaustive formal verification of Rust, SQL, or Azure. Other invariants and live requirements retain their own gates. A framework prerelease must use evidence from a revision with these gates; earlier evidence cannot qualify a change to the proof or test policy.
+Coverage is 8/8 invariant IDs, not all Rust/SQL paths or deployed Azure behavior. For `INV-08`, Lean proves the modeled settlement and interruption steps; separate TLC gates check bounded progress under stated fairness and settlement assumptions. Keep the models and implementation comparisons aligned. Earlier evidence cannot qualify a change to the proof or test policy.
 
 ### Framework prerelease
 

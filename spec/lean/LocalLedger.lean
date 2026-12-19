@@ -85,6 +85,17 @@ private def put (ledger : Ledger) (receipt : Receipt) : Tenant → Message → L
   | .b, .x => { ledger with bX := some receipt }
   | .b, .y => { ledger with bY := some receipt }
 
+private theorem get_put_same (ledger : Ledger) (receipt : Receipt) (tenant : Tenant)
+    (message : Message) : (put ledger receipt tenant message).get tenant message = some receipt := by
+  cases tenant <;> cases message <;> rfl
+
+theorem put_preserves_other_tenant (ledger : Ledger) (receipt : Receipt) (tenant other : Tenant)
+    (message otherMessage : Message) (foreign : tenant ≠ other) :
+    (put ledger receipt tenant message).get other otherMessage = ledger.get other otherMessage := by
+  cases tenant <;> cases other <;> cases message <;> cases otherMessage <;> first
+  | rfl
+  | exact False.elim (foreign rfl)
+
 private def receive (ledger : Ledger) (tenant : Tenant) (message : Message)
     (tag : Tag) : Result × Ledger :=
   match ledger.get tenant message with
@@ -250,18 +261,85 @@ theorem offer_requires_applied (ledger : Ledger) (tenant : Tenant) (message : Me
   rw [unapplied]
   rfl
 
-theorem stale_apply_preserves_state (ledger : Ledger) (tenant : Tenant) (message : Message)
-    (fence : Nat) (stale : (step ledger (.applyClaim tenant message fence)).1 = .stale) :
-    (step ledger (.applyClaim tenant message fence)).2 = ledger := by
-  change (applyEffect ledger tenant message fence).1 = .stale at stale
-  change (applyEffect ledger tenant message fence).2 = ledger
-  unfold applyEffect at stale ⊢
-  generalize liveReceipt ledger tenant message fence = live at stale ⊢
-  cases live with
-  | none => rfl
-  | some _ =>
-    generalize isApplied (ledger.get tenant (sibling message)) = occupied at stale
-    cases occupied <;> cases stale
+theorem occupied_business_key_rejects_apply (ledger : Ledger) (tenant : Tenant)
+    (message : Message) (fence : Nat) (receipt : Receipt)
+    (live : liveReceipt ledger tenant message fence = some receipt)
+    (occupied : isApplied (ledger.get tenant (sibling message)) = true) :
+    (step ledger (.applyClaim tenant message fence)).1 = .rejected ∧
+    (step ledger (.applyClaim tenant message fence)).2.get tenant message =
+      some { receipt with phase := .rejected fence } := by
+  change (applyEffect ledger tenant message fence).1 = .rejected ∧
+    (applyEffect ledger tenant message fence).2.get tenant message = _
+  rw [applyEffect, live]
+  dsimp only
+  rw [occupied, get_put_same]
+  exact ⟨rfl, rfl⟩
+
+def commitRows : Option Receipt → Nat × Nat × Nat × Nat
+  | some { phase := .applied _, .. } => (1, 1, 1, 1)
+  | _ => (0, 0, 0, 0)
+
+theorem live_apply_commits_bundle (ledger : Ledger) (tenant : Tenant)
+    (message : Message) (fence : Nat) (receipt : Receipt)
+    (live : liveReceipt ledger tenant message fence = some receipt)
+    (unoccupied : isApplied (ledger.get tenant (sibling message)) = false) :
+    (step ledger (.applyClaim tenant message fence)).1 = .applied ∧
+    commitRows ((step ledger (.applyClaim tenant message fence)).2.get tenant message) =
+      (1, 1, 1, 1) := by
+  change (applyEffect ledger tenant message fence).1 = .applied ∧
+    commitRows ((applyEffect ledger tenant message fence).2.get tenant message) = _
+  rw [applyEffect, live]
+  dsimp only
+  rw [unoccupied, get_put_same]
+  exact ⟨rfl, rfl⟩
+
+theorem abort_apply_preserves_state (ledger : Ledger) (tenant : Tenant)
+    (message : Message) (fence : Nat) :
+    step ledger (.abortApply tenant message fence) = (.aborted, ledger) := rfl
+
+theorem no_live_fence_rejects_apply (ledger : Ledger) (tenant : Tenant) (message : Message)
+    (fence : Nat) (stale : liveReceipt ledger tenant message fence = none) :
+    step ledger (.applyClaim tenant message fence) = (.stale, ledger) := by
+  change applyEffect ledger tenant message fence = _
+  rw [applyEffect, stale]
+
+private theorem transition_get {ledger : Ledger} {tenant : Tenant} {message : Message}
+    {source target : DeliveryState} {success failure : Result} {receipt : Receipt}
+    (found : ledger.get tenant message = some receipt) (atSource : receipt.delivery = source) :
+    (transitionDelivery ledger tenant message source target success failure).2.get tenant message =
+      some { receipt with delivery := target } := by
+  unfold transitionDelivery
+  rw [found]
+  dsimp only
+  rw [atSource, if_pos rfl, get_put_same]
+
+def settlementState : TransportOutcome → DeliveryState
+  | .confirmed => .transportConfirmed
+  | .uncertain => .unknown
+
+theorem queued_delivery_settles (ledger : Ledger) (tenant : Tenant) (message : Message)
+    (receipt : Receipt) (outcome : TransportOutcome)
+    (found : ledger.get tenant message = some receipt) (queued : receipt.delivery = .queued) :
+    let started := (step ledger (.start tenant message)).2
+    let settled := (step started (.finish tenant message outcome)).2
+    (settled.get tenant message).map Receipt.delivery = some (settlementState outcome) := by
+  have started : (step ledger (.start tenant message)).2.get tenant message =
+      some { receipt with delivery := .sending } := transition_get found queued
+  cases outcome <;> dsimp only
+  · change ((transitionDelivery _ tenant message .sending .transportConfirmed
+      .transportConfirmed .deliveryState).2.get tenant message).map Receipt.delivery = _
+    rw [transition_get started rfl]; rfl
+  · change ((transitionDelivery _ tenant message .sending .unknown
+      .transportUnknown .deliveryState).2.get tenant message).map Receipt.delivery = _
+    rw [transition_get started rfl]; rfl
+
+theorem interrupted_sender_reaches_manual (ledger : Ledger) (tenant : Tenant) (message : Message)
+    (receipt : Receipt) (found : ledger.get tenant message = some receipt)
+    (sending : receipt.delivery = .sending) :
+    ((step ledger (.interrupt tenant message)).2.get tenant message).map Receipt.delivery =
+      some .unknown := by
+  unfold step
+  rw [transition_get found sending]; rfl
 
 theorem unknown_delivery_cannot_restart (ledger : Ledger) (tenant : Tenant) (message : Message)
     (receipt : Receipt) (found : ledger.get tenant message = some receipt)
@@ -304,12 +382,12 @@ private def resultLabel : Result → String
   | .acknowledged => "acknowledged"
   | .ackConflict => "ack-conflict"
 
--- Phase projects state, fence, expiry, atomic commit membership, and rejection.
-private def phaseColumns : Phase → String × Nat × Nat × Nat × Nat
-  | .pending => ("pending", 0, 0, 0, 0)
-  | .leased fence expired => ("leased", fence, if expired then 1 else 0, 0, 0)
-  | .applied fence => ("applied", fence, 0, 1, 0)
-  | .rejected fence => ("rejected", fence, 0, 0, 1)
+-- Phase projects state, fence, expiry and rejection; the commit rows are separate observations.
+private def phaseColumns : Phase → String × Nat × Nat × Nat
+  | .pending => ("pending", 0, 0, 0)
+  | .leased fence expired => ("leased", fence, if expired then 1 else 0, 0)
+  | .applied fence => ("applied", fence, 0, 0)
+  | .rejected fence => ("rejected", fence, 0, 1)
 
 private def deliveryLabel : DeliveryState → String
   | .notQueued => "none"
@@ -326,7 +404,8 @@ private def ackLabel : Option Bool → String
 private def rowColumns : Option Receipt → String
   | none => "missing,0,0,0,0,0,0,0,0,0,0,0,0,none,0,none,none,none"
   | some receipt =>
-    let (state, fence, expired, committed, rejected) := phaseColumns receipt.phase
+    let (state, fence, expired, rejected) := phaseColumns receipt.phase
+    let (order, effect, outbox, audit) := commitRows (some receipt)
     let tag : Nat := match receipt.tag with | .one => 1 | .two => 2
     let conflicts : Nat := if receipt.hasConflict then 1 else 0
     let published : Nat := if receipt.published then 1 else 0
@@ -334,7 +413,7 @@ private def rowColumns : Option Receipt → String
     let consumed : Nat := if receipt.delivery = .notQueued then 0 else 1
     let attempts : Nat := if receipt.delivery.hasAttempt then 1 else 0
     let transportAck := if receipt.delivery = .transportConfirmed then some true else none
-    s!"{state},{fence},{expired},{tag},{conflicts},{committed},{committed},{committed},1,{committed},{rejected}," ++
+    s!"{state},{fence},{expired},{tag},{conflicts},{order},{effect},{outbox},1,{audit},{rejected}," ++
       s!"{published},{consumed},{deliveryLabel receipt.delivery},{attempts}," ++
       s!"{ackLabel transportAck},{ackLabel receipt.functionalAck},{ackLabel receipt.businessAck}"
 

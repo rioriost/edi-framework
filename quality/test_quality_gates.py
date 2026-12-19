@@ -16,6 +16,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from quality.check_quality_gates import (  # noqa: E402
     RELEASE_GATES,
+    TRACEABILITY,
     GateResult,
     build_evidence_manifest,
     check_clone_disposition_and_independence,
@@ -33,7 +34,7 @@ from quality.check_quality_gates import (  # noqa: E402
     validate_release_evidence,
     verified_invariants,
 )
-from quality.lean_gate import check_lean_log, proof_names  # noqa: E402
+from quality.lean_gate import AI_TEST, GRAPH_TEST, check_lean_log, proof_names  # noqa: E402
 from quality.r12_wal_delta import summarize as summarize_wal  # noqa: E402
 from quality.run_quality_gates import duplication_report  # noqa: E402
 from quality.shared_helpers import (  # noqa: E402
@@ -50,9 +51,13 @@ from quality.sort_r12_logs import sort_logs  # noqa: E402
 LEAN_TRACE_LOG = """test lean_oracle_matches_rust_and_postgres ... ok
 test ledger_trace::lean_ledger_trace_matches_postgres ... ok
 test ledger_trace::lean_delivery_trace_matches_postgres ... ok
-Lean/Rust/SQL: 72 exact persisted totals; 39 rejected vectors.
+test governance_trace::lean_graph_trace_matches_rust ... ok
+test governance_trace::lean_ai_trace_matches_rust ... ok
+Lean/Rust/SQL: 70 exact persisted totals; 41 rejected vectors.
 Lean/Rust/SQL: 116 matched ledger transitions across four traces.
 Lean/Rust/SQL: 202 matched delivery transitions across four traces.
+Lean/Rust: 44 matched graph vectors.
+Lean/Rust: 70 matched AI vectors.
 """
 
 
@@ -387,8 +392,9 @@ jobs:
             pin = sha256_hex(path.read_bytes())
             self.assertFalse(validate_release_evidence(directory, REPO_ROOT, pin))
             for gate, incomplete in (
-                ("lean_proofs", "\n".join(lean_logs["lean_proofs"].splitlines()[1:])),
-                ("postgres_trace", LEAN_TRACE_LOG.replace("test ledger_trace::lean_delivery_trace_matches_postgres ... ok", "")),
+                ("lean_proofs", lean_logs["lean_proofs"].replace("Lean proof verified: LocalGovernance.tombstoned_denied", "")),
+                ("postgres_trace", LEAN_TRACE_LOG.replace("test governance_trace::lean_ai_trace_matches_rust ... ok", "")),
+                ("postgres_trace", LEAN_TRACE_LOG.replace("44 matched graph", "43 matched graph")),
             ):
                 with self.subTest(incomplete=gate):
                     (directory / f"{gate}.log").write_text(incomplete, encoding="utf-8")
@@ -398,7 +404,7 @@ jobs:
                     ]
                     atomic_write_json(path, manifest | {"gate_results": modified})
                     errors = validate_release_evidence(directory, REPO_ROOT, sha256_hex(path.read_bytes()))
-                    self.assertTrue(any("missing or repeated" in error for error in errors), errors)
+                    self.assertTrue(any("missing" in error and "Lean" in error for error in errors), errors)
                     (directory / f"{gate}.log").write_text(lean_logs[gate], encoding="utf-8")
             for changed, error in (
                 ({"mode": "pr"}, "requires nightly"),
@@ -429,8 +435,9 @@ jobs:
     def test_lean_implementation_evidence_rejects_unexercised_or_repeated_traces(self) -> None:
         self.assertEqual(check_lean_log("postgres_trace", LEAN_TRACE_LOG), [])
         for incomplete in (
-            LEAN_TRACE_LOG.replace("72 exact", "0 exact"),
+            LEAN_TRACE_LOG.replace("70 exact", "0 exact"),
             LEAN_TRACE_LOG.replace("116 matched", "115 matched"),
+            LEAN_TRACE_LOG.replace("70 matched AI", "69 matched AI"),
             LEAN_TRACE_LOG + LEAN_TRACE_LOG,
         ):
             with self.subTest(incomplete=incomplete):
@@ -439,8 +446,9 @@ jobs:
     def test_invariant_evidence_requires_every_check_and_clean_provenance(self) -> None:
         results: list[GateResult] = [
             {"gate_id": gate, "command": ["test"], "status": "passed", "summary": "exit 0", "log_sha256": "0" * 64}
-            for gate in ("postgres_trace", "tlc_liveness", "tlc_no_settlement")
+            for gate in ("lean_proofs", "postgres_trace", "tlc_liveness", "tlc_no_settlement")
         ]
+        self.assertNotIn("INV-08", verified_invariants(REPO_ROOT, results[1:], dirty=False))
         self.assertNotIn("INV-08", verified_invariants(REPO_ROOT, results[:-1], dirty=False))
         self.assertIn("INV-08", verified_invariants(REPO_ROOT, results, dirty=False))
         self.assertEqual(verified_invariants(REPO_ROOT, results, dirty=True), [])
@@ -448,6 +456,27 @@ jobs:
         self.assertNotIn("INV-08", verified_invariants(REPO_ROOT, results, dirty=False))
         results[-1]["status"] = "skipped"
         self.assertNotIn("INV-08", verified_invariants(REPO_ROOT, results, dirty=False))
+
+    def test_invariant_traceability_rejects_missing_or_misassigned_lean_evidence(self) -> None:
+        trace_path = REPO_ROOT / TRACEABILITY
+        original = trace_path.read_bytes()
+        read_text = pathlib.Path.read_text
+        for field, entries, expected in (
+            ("lean_proofs", [], "INV-06: must declare its exact required Lean theorems"),
+            ("test_cases", [AI_TEST], "INV-06: must cite its exact required Lean implementation traces"),
+            ("test_cases", [GRAPH_TEST, AI_TEST], "INV-06: must cite its exact required Lean implementation traces"),
+        ):
+            with self.subTest(field=field, entries=entries):
+                data = loads_strict_json(original)
+                graph = next(inv for inv in data["invariants"] if inv["id"] == "INV-06")
+                graph[field] = entries
+                fixture = canonical_json_bytes(data).decode("utf-8")
+
+                def read_fixture(path: pathlib.Path, *args, text: str = fixture, **kwargs) -> str:
+                    return text if path == trace_path else read_text(path, *args, **kwargs)
+
+                with patch.object(pathlib.Path, "read_text", read_fixture):
+                    self.assertIn(expected, check_invariants_traceability(REPO_ROOT))
 
     def test_clone_gate_rejects_missing_locations_and_expired_or_non_independent_verdicts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -12,6 +12,8 @@ case $#:${1:-} in
         --skip lean_oracle_matches_rust_and_postgres
         --skip lean_ledger_trace_matches_postgres
         --skip lean_delivery_trace_matches_postgres
+        --skip lean_graph_trace_matches_rust
+        --skip lean_ai_trace_matches_rust
         --skip restored_ledger_suppresses_restarts_and_exposes_late_confirmation
       ) ;;
   1:--lean)

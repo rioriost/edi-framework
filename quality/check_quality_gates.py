@@ -27,7 +27,9 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from quality.lean_gate import LEAN_GATES, PROOFS, TRACE_LINKS, check_lean_log  # noqa: E402
+from quality.lean_gate import (  # noqa: E402
+    INVARIANT_COVERAGE, LEAN_GATES, TRACE_CASES, check_lean_log, proof_names,
+)
 from quality.shared_helpers import (  # noqa: E402
     loads_strict_json,
     require_non_empty_str,
@@ -501,6 +503,7 @@ def validate_release_evidence(
     if manifest["mode"] != "nightly" or manifest["git_tree_dirty"]:
         return ["release evidence requires nightly mode on a clean checkout"]
 
+    errors.extend(check_invariants_traceability(root))
     gates = {result["gate_id"]: result for result in manifest["gate_results"]}
     missing, unexpected = RELEASE_GATES - gates.keys(), gates.keys() - RELEASE_GATES
     if missing:
@@ -659,9 +662,18 @@ def check_invariants_traceability(root: pathlib.Path) -> list[str]:
     data = loads_strict_json(trace_path.read_text(encoding="utf-8"))
     if data.get("design") != "docs/horizondb-edi-design.md":
         errors.append("traceability must cite the canonical design")
-    invariants = data.get("invariants", [])
+    expected_inv = {f"INV-0{i}" for i in range(1, 9)}
+    if set(INVARIANT_COVERAGE) != expected_inv:
+        errors.append("Lean coverage policy must cover all eight canonical invariants")
+    if any(not proofs or not cases for proofs, cases in INVARIANT_COVERAGE.values()):
+        errors.append("each invariant must require both a Lean proof and an implementation trace")
+    if {name for proofs, _ in INVARIANT_COVERAGE.values() for name in proofs} != set(proof_names()):
+        errors.append("Lean coverage policy and required theorem inventory differ")
+    if {case for _, cases in INVARIANT_COVERAGE.values() for case in cases} != set(TRACE_CASES):
+        errors.append("Lean coverage policy and executable trace inventory differ")
+
     seen_inv: set[str] = set()
-    for inv in invariants:
+    for inv in data.get("invariants", []):
         inv_id = inv.get("id", "")
         if inv_id in seen_inv:
             errors.append(f"duplicate invariant {inv_id}")
@@ -690,17 +702,21 @@ def check_invariants_traceability(root: pathlib.Path) -> list[str]:
                 rf"\bfn\s+{re.escape(function)}\s*\(", test_path.read_text(encoding="utf-8")
             ):
                 errors.append(f"{inv_id}: cannot locate test `{case}`")
-        for rel_path in inv.get("formal_specs", []):
-            if not rel_path.endswith(".lean"):
-                continue
-            if rel_path not in TRACE_LINKS or pathlib.Path(rel_path).name not in PROOFS:
-                errors.append(f"{inv_id}: Lean spec `{rel_path}` is not checked by the release gate")
-            elif not TRACE_LINKS[rel_path].intersection(cases):
-                errors.append(f"{inv_id}: Lean spec `{rel_path}` is missing a linked implementation test")
+        if coverage := INVARIANT_COVERAGE.get(inv_id):
+            required_proofs, required_cases = coverage
+            declared_proofs = inv.get("lean_proofs", [])
+            if sorted(declared_proofs) != sorted(required_proofs):
+                errors.append(f"{inv_id}: must declare its exact required Lean theorems")
+            lean_specs = {path for path in inv.get("formal_specs", []) if path.endswith(".lean")}
+            required_specs = {f"spec/lean/{name.split('.')[0]}.lean" for name in required_proofs}
+            if lean_specs != required_specs:
+                errors.append(f"{inv_id}: must cite its required Lean specification files")
+            lean_cases = [case for case in cases if case in TRACE_CASES]
+            if sorted(lean_cases) != sorted(required_cases):
+                errors.append(f"{inv_id}: must cite its exact required Lean implementation traces")
             if not LEAN_GATES <= set(groups):
-                errors.append(f"{inv_id}: Lean specs require both proof and implementation trace gates")
+                errors.append(f"{inv_id}: Lean requires both proof and implementation trace gates")
 
-    expected_inv = {f"INV-0{i}" for i in range(1, 9)}
     if seen_inv != expected_inv:
         errors.append(
             f"invariants-traceability.json must define INV-01..INV-08; got {sorted(seen_inv)}"
@@ -738,6 +754,7 @@ TRACKED_EVIDENCE_ARTIFACTS: list[tuple[str, str]] = [
     ("spec/lean/lean-toolchain", "formal_spec"),
     ("spec/lean/LocalOrder.lean", "formal_spec"),
     ("spec/lean/LocalLedger.lean", "formal_spec"),
+    ("spec/lean/LocalGovernance.lean", "formal_spec"),
     ("spec/tla/LocalEdi.tla", "formal_spec"),
     ("spec/tla/LocalEdiProgress.tla", "formal_spec"),
     ("src/domain.rs", "product_source"),
@@ -764,6 +781,7 @@ TRACKED_EVIDENCE_ARTIFACTS: list[tuple[str, str]] = [
     ("tests/local_edi/as2_mdn.rs", "property_test"),
     ("tests/local_edi.rs", "property_test"),
     ("tests/local_edi/ledger_trace.rs", "property_test"),
+    ("tests/local_edi/governance_trace.rs", "property_test"),
     ("tests/local_edi/capacity.rs", "property_test"),
     ("tests/local_edi/https.rs", "property_test"),
     ("exercises/p3-pitr/tests.rs", "property_test"),

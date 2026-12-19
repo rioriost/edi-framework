@@ -205,7 +205,7 @@ impl SupplyChainGraphEngine {
 
     /// Ingests a committed business delta event into the active graph projection.
     /// Returns `Ok(true)` if immediately applied and watermark advanced, or `Ok(false)` if deduplicated
-    /// or parked in the gap buffer awaiting missing prior sequence numbers.
+    /// or parked in the gap buffer because of a sequence or entity-version gap.
     pub fn ingest_committed_event(&mut self, event: ProjectionDeltaEvent) -> Result<bool, P5Error> {
         Self::ingest_into_store(&mut self.active, event)
     }
@@ -243,7 +243,9 @@ impl SupplyChainGraphEngine {
             return Ok(false);
         }
 
-        Self::apply_single_contiguous_event(store, event)?;
+        if !Self::apply_single_contiguous_event(store, event)? {
+            return Ok(false);
+        }
 
         // Drain any subsequent contiguous events waiting in `gap_buffer`.
         loop {
@@ -257,7 +259,9 @@ impl SupplyChainGraphEngine {
             let Some(buffered) = store.gap_buffer.remove(&buf_key) else {
                 break;
             };
-            Self::apply_single_contiguous_event(store, buffered)?;
+            if !Self::apply_single_contiguous_event(store, buffered)? {
+                break;
+            }
         }
         Ok(true)
     }
@@ -265,7 +269,7 @@ impl SupplyChainGraphEngine {
     fn apply_single_contiguous_event(
         store: &mut GraphStore,
         event: ProjectionDeltaEvent,
-    ) -> Result<(), P5Error> {
+    ) -> Result<bool, P5Error> {
         let tenant_key = event.tenant.role().to_owned();
         let v_key = (tenant_key.clone(), event.canonical_vertex_id.clone());
 
@@ -279,14 +283,14 @@ impl SupplyChainGraphEngine {
                     (tenant_key, event.partition_id.clone(), event.sequence_no),
                     event,
                 );
-                return Ok(());
+                return Ok(false);
             }
         } else if event.entity_version != 1 {
             store.gap_buffer.insert(
                 (tenant_key, event.partition_id.clone(), event.sequence_no),
                 event,
             );
-            return Ok(());
+            return Ok(false);
         }
 
         store.vertices.insert(
@@ -336,7 +340,7 @@ impl SupplyChainGraphEngine {
         store
             .watermark_committed_at_ms
             .insert(part_key, event.committed_at_ms);
-        Ok(())
+        Ok(true)
     }
 
     /// Rebuilds a staging graph from an authoritative writer snapshot stream, validates the

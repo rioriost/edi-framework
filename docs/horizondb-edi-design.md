@@ -273,14 +273,16 @@ flowchart LR
 
 | ID | Property | Evidence |
 |---|---|---|
-| INV-01 | tenant authorization: no effect/read on ungranted tenant | Lean auth policy theorem; DB/AGE/API/AI cross-tenant tests |
+| INV-01 | tenant authorization: no effect/read on ungranted tenant | Lean tenant-write and consumption contracts; PostgreSQL conformance and cross-tenant tests |
 | INV-02 | effect uniqueness per logical message and business key | Lean transition invariant; unique ledger; concurrent replay |
 | INV-03 | committed effect implies committed outbox+audit | Lean abstract transaction; actual SQL rollback fault tests |
-| INV-04 | stale fence cannot apply; legal state transitions only | Lean induction, TLC interleaving, DB CAS tests |
-| INV-05 | quantities/amounts preserved under defined mapping; exact currency rounding | Lean rational/decimal semantics, executable oracle, property tests |
-| INV-06 | graph assertions have authorized provenance and current version | Lean projection specification, rebuild/delete/ACL tests |
-| INV-07 | AI cannot commit business effects or bypass approval | Lean policy theorem, actual role/tool/egress security tests |
-| INV-08 | eventual progress or explicit terminal/manual state | TLC liveness under bounded faults, fairness and partner assumptions; timeout tests |
+| INV-04 | stale fence cannot apply; legal state transitions only | Lean fence and delivery-transition contracts, TLC interleaving, PostgreSQL conformance |
+| INV-05 | quantities/amounts preserved under defined mapping; exact currency rounding | Lean integer quantity and minor-unit amount oracle for the local profile, PostgreSQL conformance, property tests |
+| INV-06 | graph assertions have authorized provenance and current version | Lean single-entity projection and access contracts, Rust oracle comparisons, rebuild/delete/ACL tests |
+| INV-07 | AI cannot commit business effects or bypass approval | Lean approval and advisory policy contracts, Rust oracle comparisons, integration and tool tests |
+| INV-08 | eventual progress or explicit terminal/manual state | Lean settlement/interruption steps and PostgreSQL conformance; separate TLC liveness under bounded faults and stated fairness and partner assumptions |
+
+The [release traceability inventory](../quality/invariants-traceability.json) requires exact, axiom-free Lean contracts and executed implementation comparisons for all eight IDs. This coverage is of the invariant inventory: the proofs are about models and the executable comparisons exercise selected Rust/SQL paths. Deployment-specific behavior is qualified separately.
 
 Lean spec shape (illustrative pseudocode; not checked):
 
