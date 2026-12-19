@@ -11,8 +11,8 @@ use edi_local::{
         DeliveryAxisState, FairTenantScheduler, MultiAxisDeliveryTracker, P4Error,
         PartnerAgreement, X12Envelope, X12Version, compute_mic_sha256, evaluate_capacity_benchmark,
         format_edifact_orders, format_x12_850, format_x12_850_with_envelope, parse_edifact_orders,
-        parse_x12_850, summarize_capacity_samples, verify_as2_and_parse_edifact,
-        verify_as2_and_parse_order, verify_as2_and_parse_x12_850,
+        parse_x12_850, summarize_capacity_samples, validate_capacity_benchmark_plan,
+        verify_as2_and_parse_edifact, verify_as2_and_parse_order, verify_as2_and_parse_x12_850,
     },
     p5_graph_ai::{
         AdvisoryEnrichmentOutcome, AiGovernanceBoundary, CandidateClaim, CopilotToolAction,
@@ -733,6 +733,16 @@ fn capacity_benchmark_requires_a_consistent_full_window_and_exact_thresholds() {
     observation.completed_by_cell =
         BTreeMap::from([("A".into(), 4_140_001), ("B".into(), 3_059_999)]);
     assert!(evaluate_capacity_benchmark(&observation).is_err());
+}
+
+#[test]
+fn capacity_benchmark_preflight_rejects_short_window_or_imbalanced_cells() {
+    let offers = vec![2_000; 3_600];
+    let balanced = BTreeMap::from([("A".into(), 4_140_000), ("B".into(), 3_060_000)]);
+    assert!(validate_capacity_benchmark_plan(&offers, &balanced).is_ok());
+    assert!(validate_capacity_benchmark_plan(&offers[..3_599], &balanced).is_err());
+    let imbalanced = BTreeMap::from([("A".into(), 4_140_001), ("B".into(), 3_059_999)]);
+    assert!(validate_capacity_benchmark_plan(&offers, &imbalanced).is_err());
 }
 
 #[test]

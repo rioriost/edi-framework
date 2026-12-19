@@ -137,6 +137,7 @@ impl Cluster {
             .canonicalize()
             .unwrap()
             .join("target");
+        fs::create_dir_all(&target).expect("create PITR fixture parent");
         let dir = tempfile::Builder::new()
             .prefix("p3pitr-")
             .tempdir_in(&target)

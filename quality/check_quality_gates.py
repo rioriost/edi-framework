@@ -697,6 +697,7 @@ TRACKED_EVIDENCE_ARTIFACTS: list[tuple[str, str]] = [
     ("tests/local_edi/as2_mdn.rs", "property_test"),
     ("tests/local_edi/capacity.rs", "property_test"),
     ("tests/local_edi/https.rs", "property_test"),
+    ("exercises/p3-pitr/tests.rs", "property_test"),
     ("tests/property_invariants.rs", "property_test"),
     ("tests/property/mod.rs", "property_test"),
     ("scripts/test-edi-local.sh", "property_test"),
