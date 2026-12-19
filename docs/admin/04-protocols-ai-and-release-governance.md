@@ -183,16 +183,16 @@ CI は `scripts/run-quality-gates.sh --pr` / `--nightly` でコマンド・結�
 - `TraceabilityMatrix::manifest_sha256(&plan)` は、`RolloutPlan` に指定した対象の `target_sha256`、トポロジー、P5 の有効／無効、全対象セルと最初のカナリアセル、候補・切戻し先のイメージ／SBOM／来歴、監視閾値を、地域 DR の測定値を含む全証跡とともにハッシュ化します。Azure の対象指紋は、末尾の `/` を除いた小文字のリソース ID（UTF-8）の SHA-256 とします。3 者が最新の証跡採取時刻より後に同一のハッシュを承認します。旧形式の承認は取り直してください。
 - 判定器は承認記録の整合性を検査しますが、署名・承認者の権限・証跡の真正性は検証しません。デプロイ実行側でこれらを検証し、実際の展開先・構成から確認した計画を使ってください。保存済みの判定レポート JSON は監査用です。展開時は元の証跡と承認から再評価します。
 
-**ファイルから照合する:** `plan.json` に `RolloutPlan`、`evidence.json` に `RequirementEvidence` の配列、`approvals.json` に `StakeholderApproval` の配列を置きます。各ファイルは 64 KiB 以下で、フィールド名・列挙値は [`src/p6_readiness.rs`](../../src/p6_readiness.rs) の定義に従います。承認用ハッシュの生成と、承認後の照合は別工程です。
+**ファイルから照合する:** `plan.json` に `RolloutPlan`、`evidence.json` に `RequirementEvidence` の配列、`approvals.json` に `StakeholderApproval` の配列を置きます。各 JSON は 64 KiB 以下で、フィールド名・列挙値は [`src/p6_readiness.rs`](../../src/p6_readiness.rs) の定義に従います。`Verified` の証跡ごとに、レビュー済みの実ファイルを `artifacts/<artifact_sha256>` に保管します。ファイル名は記録された小文字 SHA-256（拡張子なし）です。作業者専用のディレクトリを使い、照合中は内容を変更しないでください。
 
 ```bash
 cargo run --locked --bin edi-check-release-readiness -- \
-  --manifest-sha256 plan.json evidence.json
+  --manifest-sha256 plan.json evidence.json artifacts
 cargo run --locked --bin edi-check-release-readiness -- \
-  --check plan.json evidence.json approvals.json "$TARGET_SHA256" "$APPROVED_MANIFEST_SHA256"
+  --check plan.json evidence.json approvals.json artifacts "$TARGET_SHA256" "$APPROVED_MANIFEST_SHA256"
 ```
 
-前者はハッシュを出すだけで、判定は行いません。後者には、実際の対象から別途取得した `TARGET_SHA256` と、承認時に信頼できる経路で保管した `APPROVED_MANIFEST_SHA256` を指定します。後者は整合した場合だけレポート JSON を出し、不一致・未達・重複した証跡や役割は非ゼロ終了します。成果物 URI にはアクセスせず、配備もしません。候補コミットの nightly 証跡照合、[P3 の来歴・SBOM 検証](../../labs/p3/release/README.md)、対象環境の実機確認とは別の工程です。
+両方のコマンドで実ファイルの SHA-256 を照合し、欠落・不一致・シンボリックリンクは拒否します。前者はハッシュを出すだけで、リリース可否の判定は行いません。後者には、実際の対象から別途取得した `TARGET_SHA256` と、承認時に信頼できる経路で保管した `APPROVED_MANIFEST_SHA256` を指定します。後者は整合した場合だけレポート JSON を出します。URI にはアクセスせず、証跡の真正性や測定内容の妥当性は別途確認が必要です。候補コミットの nightly 証跡照合、[P3 の来歴・SBOM 検証](../../labs/p3/release/README.md)、対象環境の実機確認、配備は別工程です。
 
 ### 3. 1 セル限定カナリア展開と自動停止・切戻し（`StagedRolloutController`）
 リリースは全セル一括で行わず、以下の段階を踏みます。

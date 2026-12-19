@@ -188,16 +188,16 @@ Starting a production rollout requires signed approvals from three distinct prin
 - `TraceabilityMatrix::manifest_sha256(&plan)` covers the `RolloutPlan` (target fingerprint, topology, P5 setting, permitted cells and designated canary cell, candidate and rollback image/SBOM/provenance digests, and guardrail thresholds) and all requirement records, including regional DR measurements. For Azure, use the SHA-256 of the UTF-8 lowercase resource ID without a trailing slash as `target_sha256`. All three approvals must bind to this digest and be newer than the latest evidence. Reissue approvals made against the old digest format.
 - The evaluator checks consistency, not the authenticity of signatures, roles, or evidence. The deployment executor must verify those and build its plan from the actual target and configuration. Stored report JSON is for audit; re-evaluate the original evidence and approvals when making a rollout decision.
 
-**Check saved records:** Provide a `RolloutPlan` object in `plan.json`, an array of `RequirementEvidence` in `evidence.json`, and an array of `StakeholderApproval` in `approvals.json`. Each JSON file is limited to 64 KiB. Use the field and enum names defined in [`src/p6_readiness.rs`](../../../src/p6_readiness.rs). Generate the digest before approval; check the records afterward.
+**Check saved records:** Provide a `RolloutPlan` object in `plan.json`, an array of `RequirementEvidence` in `evidence.json`, and an array of `StakeholderApproval` in `approvals.json`. Each JSON file is limited to 64 KiB. Use the field and enum names defined in [`src/p6_readiness.rs`](../../../src/p6_readiness.rs). For every `Verified` record, place the reviewed file at `artifacts/<artifact_sha256>`, using the recorded lowercase SHA-256 as the filename with no extension. Use a private directory and leave its contents unchanged while checking.
 
 ```bash
 cargo run --locked --bin edi-check-release-readiness -- \
-  --manifest-sha256 plan.json evidence.json
+  --manifest-sha256 plan.json evidence.json artifacts
 cargo run --locked --bin edi-check-release-readiness -- \
-  --check plan.json evidence.json approvals.json "$TARGET_SHA256" "$APPROVED_MANIFEST_SHA256"
+  --check plan.json evidence.json approvals.json artifacts "$TARGET_SHA256" "$APPROVED_MANIFEST_SHA256"
 ```
 
-The first command prints a digest, not a readiness decision. For the second, get `TARGET_SHA256` independently from the actual target and `APPROVED_MANIFEST_SHA256` from the trusted approval record. The check emits report JSON only on success; mismatches, unmet requirements, and duplicate evidence or roles exit nonzero. It neither fetches evidence URIs nor deploys. Verify candidate nightly evidence, [P3 provenance and SBOM attestations](../../../labs/p3/release/README.md), and live conditions separately.
+Both commands hash the actual files and reject missing files, mismatches, and symlinks. The first prints a digest, not a readiness decision. For the second, get `TARGET_SHA256` independently from the actual target and `APPROVED_MANIFEST_SHA256` from the trusted approval record. The check emits report JSON only on success. It does not fetch artifact URIs or establish that the evidence is authentic or the measurements valid. Verify candidate nightly evidence, [P3 provenance and SBOM attestations](../../../labs/p3/release/README.md), and live conditions separately.
 
 ### 3. Single-Cell Canary Promotion & Automatic Rollback (`StagedRolloutController`)
 Rollouts progress through verifiable stages with automatic rollback guardrails:

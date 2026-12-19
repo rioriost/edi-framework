@@ -5,6 +5,7 @@ use edi_local::p6_readiness::{
 };
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs,
@@ -27,8 +28,36 @@ impl Fixture {
             sbom_spdx_sha256: "33".repeat(32),
             slsa_provenance_sha256: "44".repeat(32),
         };
+        let dir = tempfile::tempdir().unwrap();
+        let artifacts = dir.path().join("artifacts");
+        fs::create_dir(&artifacts).unwrap();
+        let evidence = ReviewRequirementId::ALL
+            .into_iter()
+            .map(|requirement| {
+                let mut artifact = format!("Synthetic artifact for {}\n", requirement.code());
+                if requirement == ReviewRequirementId::R12CapacityCellSizingAndAiQuota {
+                    artifact.push_str(&"x".repeat(128 * 1024));
+                }
+                let artifact_sha256 = format!("{:x}", Sha256::digest(artifact.as_bytes()));
+                let status =
+                    if requirement == ReviewRequirementId::R18GraphTenancyScalingAndIsolation {
+                        VerificationStatus::PendingExternalTarget
+                    } else {
+                        fs::write(artifacts.join(&artifact_sha256), artifact).unwrap();
+                        VerificationStatus::Verified
+                    };
+                RequirementEvidence {
+                    requirement,
+                    status,
+                    artifact_uri: format!("evidence://{}", requirement.code()),
+                    artifact_sha256,
+                    verified_at_epoch_ms: 1_700_000_000_000,
+                    regional_dr: None,
+                }
+            })
+            .collect();
         let mut fixture = Self {
-            dir: tempfile::tempdir().unwrap(),
+            dir,
             plan: RolloutPlan {
                 target_sha256: "55".repeat(32),
                 topology_scope: DeploymentTopologyScope::SingleRegionPrimary,
@@ -39,17 +68,7 @@ impl Fixture {
                 rollback_bundle: bundle("22"),
                 thresholds: GuardrailThresholds::default(),
             },
-            evidence: ReviewRequirementId::ALL
-                .into_iter()
-                .map(|requirement| RequirementEvidence {
-                    requirement,
-                    status: VerificationStatus::Verified,
-                    artifact_uri: format!("evidence://{}", requirement.code()),
-                    artifact_sha256: "66".repeat(32),
-                    verified_at_epoch_ms: 1_700_000_000_000,
-                    regional_dr: None,
-                })
-                .collect(),
+            evidence,
             approvals: Vec::new(),
             manifest: String::new(),
         };
@@ -107,8 +126,18 @@ impl Fixture {
             "plan.json",
             "evidence.json",
             "approvals.json",
+            "artifacts",
             target,
             manifest,
+        ])
+    }
+
+    fn digest(&self) -> Output {
+        self.run(&[
+            "--manifest-sha256",
+            "plan.json",
+            "evidence.json",
+            "artifacts",
         ])
     }
 
@@ -124,7 +153,7 @@ fn checks_pinned_plan_evidence_and_approvals_without_deploying() {
     let mut fixture = Fixture::new();
     fixture.evidence.reverse();
     fixture.write("evidence.json", &fixture.evidence);
-    let digest = fixture.run(&["--manifest-sha256", "plan.json", "evidence.json"]);
+    let digest = fixture.digest();
     assert!(digest.status.success(), "{:?}", digest.stderr);
     assert_eq!(digest.stdout, format!("{}\n", fixture.manifest).as_bytes());
     let approved = fixture.check(&fixture.plan.target_sha256, &fixture.manifest);
@@ -147,6 +176,40 @@ fn checks_pinned_plan_evidence_and_approvals_without_deploying() {
         fixture.check(&fixture.plan.target_sha256, &fixture.manifest),
         "approved SHA-256",
     );
+}
+
+#[test]
+fn checks_artifact_bytes_before_emitting_a_digest_or_readiness_report() {
+    let fixture = Fixture::new();
+    let r12 = fixture
+        .evidence
+        .iter()
+        .find(|entry| entry.requirement == ReviewRequirementId::R12CapacityCellSizingAndAiQuota)
+        .unwrap();
+    let path = fixture
+        .dir
+        .path()
+        .join("artifacts")
+        .join(&r12.artifact_sha256);
+    let original = fixture.dir.path().join("reviewed-r12");
+    fs::rename(&path, &original).unwrap();
+    fixture.assert_rejected(fixture.digest(), "R12 artifact");
+    let check = || fixture.check(&fixture.plan.target_sha256, &fixture.manifest);
+    fixture.assert_rejected(check(), "R12 artifact");
+
+    fs::write(&path, b"not the approved evidence").unwrap();
+    for output in [fixture.digest(), check()] {
+        fixture.assert_rejected(output, "SHA-256 mismatch");
+    }
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    fixture.assert_rejected(check(), "expected a regular file");
+    #[cfg(unix)]
+    {
+        fs::remove_dir(&path).unwrap();
+        std::os::unix::fs::symlink(original, &path).unwrap();
+        fixture.assert_rejected(check(), "expected a regular file");
+    }
 }
 
 #[test]

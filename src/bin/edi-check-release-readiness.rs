@@ -1,8 +1,11 @@
 use edi_local::p6_readiness::{
-    RequirementEvidence, RolloutPlan, StakeholderApproval, TraceabilityMatrix,
+    RequirementEvidence, ReviewRequirementId, RolloutPlan, StakeholderApproval, TraceabilityMatrix,
+    VerificationStatus,
 };
 use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     env,
     error::Error,
     ffi::OsString,
@@ -15,8 +18,8 @@ use std::{
 const MAX_INPUT_BYTES: u64 = 64 * 1024;
 const USAGE: &str = "\
 Usage:
-  edi-check-release-readiness --manifest-sha256 PLAN.json EVIDENCE.json
-  edi-check-release-readiness --check PLAN.json EVIDENCE.json APPROVALS.json TARGET_SHA256 MANIFEST_SHA256";
+  edi-check-release-readiness --manifest-sha256 PLAN.json EVIDENCE.json ARTIFACT_DIR
+  edi-check-release-readiness --check PLAN.json EVIDENCE.json APPROVALS.json ARTIFACT_DIR TARGET_SHA256 MANIFEST_SHA256";
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, Box<dyn Error>> {
     let contextualize = |error: io::Error| format!("{}: {error}", path.display());
@@ -51,13 +54,74 @@ fn read_release_inputs(
     Ok((plan, matrix))
 }
 
+fn verify_artifacts(matrix: &TraceabilityMatrix, directory: &Path) -> Result<(), Box<dyn Error>> {
+    if !directory
+        .symlink_metadata()
+        .map_err(|error| format!("artifact directory {}: {error}", directory.display()))?
+        .is_dir()
+    {
+        return Err(format!(
+            "{}: expected an artifact directory, not a symlink",
+            directory.display()
+        )
+        .into());
+    }
+    let mut checked = BTreeSet::new();
+    for id in ReviewRequirementId::ALL {
+        let Some(entry) = matrix.get(id) else {
+            continue;
+        };
+        if entry.status != VerificationStatus::Verified {
+            continue;
+        }
+        if !entry.has_valid_digest() {
+            return Err(format!("{}: invalid verified evidence URI or SHA-256", id.code()).into());
+        }
+        if !checked.insert(entry.artifact_sha256.as_str()) {
+            continue;
+        }
+        let path = directory.join(&entry.artifact_sha256);
+        let contextualize =
+            |error: io::Error| format!("{} artifact {}: {error}", id.code(), path.display());
+        if !path.symlink_metadata().map_err(contextualize)?.is_file() {
+            return Err(format!(
+                "{} artifact {}: expected a regular file",
+                id.code(),
+                path.display()
+            )
+            .into());
+        }
+        let mut file = File::open(&path).map_err(contextualize)?;
+        let mut hash = Sha256::new();
+        io::copy(&mut file, &mut hash).map_err(contextualize)?;
+        if format!("{:x}", hash.finalize()) != entry.artifact_sha256 {
+            return Err(format!(
+                "{} artifact {}: SHA-256 mismatch",
+                id.code(),
+                path.display()
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     match args {
-        [mode, plan, evidence] if mode == "--manifest-sha256" => {
+        [mode, plan, evidence, artifacts] if mode == "--manifest-sha256" => {
             let (plan, matrix) = read_release_inputs(Path::new(plan), Path::new(evidence))?;
+            verify_artifacts(&matrix, Path::new(artifacts))?;
             writeln!(io::stdout().lock(), "{}", matrix.manifest_sha256(&plan))?;
         }
-        [mode, plan, evidence, approvals, target_pin, manifest_pin] if mode == "--check" => {
+        [
+            mode,
+            plan,
+            evidence,
+            approvals,
+            artifacts,
+            target_pin,
+            manifest_pin,
+        ] if mode == "--check" => {
             let (plan, matrix) = read_release_inputs(Path::new(plan), Path::new(evidence))?;
             if target_pin.to_str() != Some(&plan.target_sha256) {
                 return Err("plan target does not match the trusted target SHA-256".into());
@@ -70,6 +134,7 @@ fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
             if !report.is_ready() {
                 return Err(format!("{:?}", report.block_reasons()).into());
             }
+            verify_artifacts(&matrix, Path::new(artifacts))?;
             let mut stdout = io::stdout().lock();
             serde_json::to_writer(&mut stdout, &report)?;
             writeln!(stdout)?;
