@@ -3,13 +3,13 @@
 **[English](README.md)** | **日本語**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release: v1.0.0](https://img.shields.io/badge/Release-v1.0.0-green.svg)](Cargo.toml)
+[![Stable release: v1.0.0](https://img.shields.io/badge/Stable-v1.0.0-green.svg)](https://github.com/rioriost/edi-framework/releases/tag/v1.0.0)
 
-本リポジトリは、**Azure HorizonDB（PostgreSQL 17 互換マネージド DB）** をトランザクション正本（System of Record）として、高信頼・閉域・マルチテナント対応の EDI（電子データ交換）システムを構築・運用するための公式リファレンスフレームワーク（v1.0.0）です。
+本リポジトリは、**Azure HorizonDB（PostgreSQL 17 互換マネージド DB）** をトランザクション正本（System of Record）として、高信頼・閉域・マルチテナント対応の EDI（電子データ交換）システムを構築するためのリファレンスフレームワークです。
 
-> **リファレンス実装の検証範囲（v1.0.0）**
+> **フレームワークの仮リリース：ソースの評価用であり、本番配備ではありません**
 >
-> P0〜P6 の参照実装と検証手段を提供します。ローカル検証はマネージドサービスの容量や本番適格性を証明しません。HorizonDB の 60 分負荷試験は本リポジトリに実測結果がありません。明示的に有効化したループバックの `/as2` は限定プロファイルの署名付き同期受領に対応します。本番ゲートウェイへの組み込みと取引先との相互運用試験は別途必要です。
+> P0〜P6 の参照実装は、Azure サブスクリプションやディスク暗号化セット（DES）なしで、使い捨ての PostgreSQL 17 と合成データを使って評価できます。HorizonDB の 60 分容量目標（R12）は未実証です。明示的に有効化したループバックの `/as2` は限定プロファイルの署名付き同期受領に対応します。本番ゲートウェイへの組み込みと取引先との相互運用試験は別途必要です。[仮リリースと本番導入の条件](docs/admin/04-protocols-ai-and-release-governance.md#フレームワークの仮リリース)を参照してください。
 
 ---
 
@@ -25,8 +25,8 @@
 3. **完全閉域ネットワークとマネージド ID（パスワードレス）運用**
    - HorizonDB、Blob Storage、Service Bus Premium、Key Vault のすべてを Private Endpoint + Private DNS Zone 経由で接続し、パブリックネットワークアクセスを無効化。
    - 閉域 VM の起動順序と IMDS 非 root アクセス遮断を暗号学的レシートで検証する 4 段階閉域ブートガード（`labs/p3/edi-ha/`）を同梱。
-4. **実証済みの HA / 同一リージョン PITR 復旧プロトコル**
-   - ゾーン冗長（Zone HA）Writer フェイルオーバー時の無重複自動再開に加え、時点復元（PITR）時に**独立 4 系統（SQL 台帳・Blob 原本・監査 WORM・取引先受領記録）**を照合・補修し、永続ルーティング Epoch の CAS 更新で安全に経路を切り替える復旧ランブックと検証器（`labs/p3/recovery/`）を提供します。
+4. **ゾーン HA と同一リージョン PITR の 4 系統照合**
+   - 時点復元（PITR）時に**独立 4 系統（SQL 台帳・Blob 原本・監査 WORM・取引先受領記録）**を照合し、永続ルーティング Epoch の CAS 更新で経路を切り替える復旧ランブックと検証器（`labs/p3/recovery/`）を提供します。過去の Azure ラボでは `RPO = 0.0s`、`RTO = 3,079.33s` を実測しましたが、新規配備の適格性を示す結果ではありません。
 5. **国際プロトコル（AS2 / UN/EDIFACT / ANSI X12）・Supply Chain Graph・AI 安全境界・段階リリース統制**
    - AS2 の SHA-256 MIC を照合し、単一明細の **UN/EDIFACT D.96A `ORDERS`** と **ANSI ASC X12 `850`** を整数マイナー単位の同一 `Order` に正規化します。受領・機能・業務 ACK と配送状態を区別します（`src/p4_protocol.rs`）。
    - 台帳従属の Supply Chain Graph 投影（会社間グラント即時失効）と、基幹 EDI を一切阻害しない Fail-Open / 人間承認必須の AI・Copilot 境界（`src/p5_graph_ai.rs`）。
@@ -87,9 +87,9 @@
 
 ---
 
-## クイックスタート（ローカル環境での全機能検証）
+## クイックスタート（ローカル検証）
 
-Azure リソースをデプロイする前に、管理端末上の使い捨て PostgreSQL 17 インスタンスを用いて、フレームワークの全機能と不変条件（`INV-01`〜`INV-08`）をオフラインで検証できます。
+Azure リソースを配備する前に、使い捨ての PostgreSQL 17 でフレームワークのローカル動作と不変条件（`INV-01`〜`INV-08`）を検証できます。
 
 ### 1. コア単体試験および P4/P5/P6 エンドツーエンド受入試験の実行
 ```bash

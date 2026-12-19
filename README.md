@@ -3,13 +3,13 @@
 **English** | **[日本語](README.ja.md)**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release: v1.0.0](https://img.shields.io/badge/Release-v1.0.0-green.svg)](Cargo.toml)
+[![Stable release: v1.0.0](https://img.shields.io/badge/Stable-v1.0.0-green.svg)](https://github.com/rioriost/edi-framework/releases/tag/v1.0.0)
 
-An enterprise-grade, formally specified reference framework (v1.0.0) for building and operating high-assurance, zero-trust, multi-tenant B2B Electronic Data Interchange (EDI) systems backed by **Azure HorizonDB (PostgreSQL 17-compatible managed database)** as the transactional System of Record.
+A formally specified reference framework for building high-assurance, zero-trust, multi-tenant B2B Electronic Data Interchange (EDI) systems backed by **Azure HorizonDB (PostgreSQL 17-compatible managed database)** as the transactional System of Record.
 
-> **Reference release (v1.0.0)**
+> **Framework prerelease: source evaluation, not a production deployment**
 >
-> The repository contains reference implementations and checks for P0–P6. Local checks do not establish managed-service capacity or production readiness. The HorizonDB 60-minute load target has no measured result in this repository. The opt-in loopback `/as2` route issues signed synchronous receipts for a limited profile; production gateway integration and partner interoperability testing are still required.
+> The P0–P6 reference implementation can be evaluated with disposable PostgreSQL 17 and synthetic data, without an Azure subscription or a Disk Encryption Set (DES). The 60-minute HorizonDB capacity target (R12) is not yet qualified. The opt-in loopback `/as2` route issues signed synchronous receipts for a limited profile; production gateway integration and partner interoperability testing are still required. See the [prerelease and production requirements](docs/admin/en/04-protocols-ai-and-release-governance.md#framework-prerelease).
 
 ---
 
@@ -25,8 +25,8 @@ An enterprise-grade, formally specified reference framework (v1.0.0) for buildin
 3. **Zero-Trust Private Networking & Passwordless Managed Identity**
    - Public network access is disabled across HorizonDB, Blob Storage, Service Bus Premium, and Key Vault; all traffic traverses Private Endpoints and verified Private DNS Zones.
    - Includes a 4-stage air-gapped VM boot guard (`labs/p3/edi-ha/`) that cryptographically proves `nftables` IMDS lockdown before network activation.
-4. **Proven Zone HA & 4-System PITR Reconciliation**
-   - Supports zero-duplicate recovery across Zone HA writer failovers and provides a 7-step Point-in-Time Restore (PITR) runbook and verifier (`labs/p3/recovery/`) that reconciles **four independent systems (SQL Ledger, Raw Blob Store, WORM Audit Store, and Partner Receipt Logs)** before CAS-incrementing the routing epoch (`RPO = 0.0s`, `RTO = 3,079.33s` measured on live Azure).
+4. **Zone HA & 4-System PITR Reconciliation**
+   - Provides a 7-step Point-in-Time Restore (PITR) runbook and verifier (`labs/p3/recovery/`) that reconciles **four independent systems (SQL Ledger, Raw Blob Store, WORM Audit Store, and Partner Receipt Logs)** before CAS-incrementing the routing epoch. A prior Azure lab measured `RPO = 0.0s`, `RTO = 3,079.33s`; those results do not qualify a new deployment.
 5. **Global EDI Protocols (AS2 / UN/EDIFACT / ANSI X12), Supply Chain Graph, AI Governance & Canary Rollouts**
    - **EDI Reference Profiles (`src/p4_protocol.rs`)**: SHA-256 MIC verification, single-line **UN/EDIFACT D.96A `ORDERS`** and **ANSI ASC X12 `850`** normalization to integer minor units, and a delivery tracker with distinct transport, functional, and business ACKs.
    - **Ledger-Subordinate Graph & Fail-Open AI (`src/p5_graph_ai.rs`)**: Contiguous-watermark supply chain graph projections with instant cross-company grant revocation (`INV-06`), plus a non-blocking fail-open AI boundary requiring human CAS approval and enforcing read-only Copilot tool access (`INV-07`).
@@ -89,7 +89,7 @@ Administrators building and operating an EDI system with this framework should c
 
 ## Quickstart: Full Local Verification Suite
 
-Before provisioning Azure resources, administrators can verify all framework capabilities and invariants (`INV-01`–`INV-08`) offline using a disposable local PostgreSQL 17 instance:
+Before provisioning Azure resources, use a disposable local PostgreSQL 17 instance to exercise the framework's local contracts and invariants (`INV-01`–`INV-08`):
 
 ### 1. Run Core Unit Tests & P4/P5/P6 End-to-End Acceptance Suite
 ```bash

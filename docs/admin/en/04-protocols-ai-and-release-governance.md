@@ -212,8 +212,21 @@ Pass the candidate's actual activation time for the canary cell to `start_canary
 
 ## 4.4 Production Go-Live Checklist for Administrators
 
-This repository provides the P0–P6 reference implementation, IaC, and verification suites. Local checks and prior lab runs do not qualify the current candidate for production. Require quality gate evidence for the candidate commit, R01–R18 evidence for the target configuration, and the three stakeholder approvals described above. Measure R12 on an approved, isolated HorizonDB setup. If you use AS2, integrate it with the production gateway and qualify interoperability with your partners separately. Complete these environment-specific integrations before going live:
+### Framework prerelease
 
+A prerelease distributes the P0–P6 reference source, IaC examples, and verification instructions for evaluation. The [local quickstart](../../../README.md#quickstart-full-local-verification-suite) uses disposable PostgreSQL 17 and synthetic data; it does not need Azure or a Disk Encryption Set (DES).
+
+- Mark the distribution as a prerelease. Record its source commit and archive SHA-256, the commit and manifest SHA-256 of the passing nightly evidence, and the known limitations. Verify the evidence against its own clean commit. If it predates documentation-only edits, identify both commits and confirm no executable code, dependencies, configuration, IaC, or test definitions differ. Do not report that the later commit itself ran those checks.
+- Mark the managed HorizonDB R12 run as **not verified** until measured. The R12 Bastion lab's approved DES inputs are required to run that design, not to distribute the source. No lab admission check or production guardrail is waived by a prerelease. Do not interpret local tests or results from an earlier lab as current Azure capacity, live partner interoperability, or permission to deploy.
+
+### Before production rollout
+
+Require quality evidence for the exact candidate commit, R01–R18 evidence for the target configuration, and the three stakeholder approvals described above. Verify the candidate and rollback OCI images, provenance, and SBOMs. Measure [R12](#4-r12-load-run-evidence) on an approved, isolated HorizonDB setup; test the live canary, fencing and rollback. If you use AS2, integrate it with the production gateway and qualify interoperability with your partners separately. Configure and verify these environment-specific controls:
+
+- [ ] **Apply the target's disk encryption and Azure Policy requirements.**
+  - Where the target requires customer-managed encryption for managed disks, use the organization-approved DES references or its documented automatic association process. At deployment, confirm scope, region, DES identity access to the correct enabled key, and key availability. Before use, read back each applicable disk's encryption type and DES ID and each applicable VM's host encryption setting. Missing or unverified controls block deployment; do not fall back to platform keys where customer-managed keys are required. Check any separate Blob or database key requirements with the service owner.
+- [ ] **Verify private access, Defender for Storage, and diagnostics in the target.**
+  - Verify Private Link, DNS, TLS, and least-privilege Entra access using the [deployment guide](02-deployment-and-network.md). Confirm the approved diagnostic destinations and effective scope of Defender, including any asynchronously added identities, grants, Event Grid resources or Storage network rules. Stop on an unapproved data path or destination rather than disabling Defender or bypassing policy.
 - [ ] **Bind Production GitHub Repository & Entra OIDC Federation** ([`labs/p3/release/README.md`](../../../labs/p3/release/README.md))
   - Configure your organization's protected GitHub environment approvers and bind the production deployment UAMI federated credential (`issuer`/`subject`/`audience`) to promote signed images into your production ACR.
 - [ ] **Register Live Trading Partner Endpoints & Commercial mTLS / AS2 Certificates** ([`labs/p3/secret-rotation/README.md`](../../../labs/p3/secret-rotation/README.md))
