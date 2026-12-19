@@ -97,13 +97,13 @@ cargo test --locked --lib --test p4_p5_acceptance
 ```
 
 ### 2. PostgreSQL 17 を使ったテナント分離・障害注入・物理 PITR 復旧演習の実行
-PostgreSQL 17 のバイナリディレクトリ（`initdb`, `pg_ctl`, `postgres`, `pg_basebackup`）を `PG_BIN` に指定して実行します。
+PostgreSQL 17 のバイナリ（`initdb`, `pg_ctl`, `postgres`, `pg_basebackup`）を `PATH` に追加するか、そのディレクトリを `PG_BIN` に指定します。深いディレクトリで PostgreSQL が Unix ドメインソケットを作成できない場合は、短い実パスにチェックアウトまたは展開してください。テストハーネスは専用ソケットを `target/` 配下に作成します。
 
 ```bash
 # 1) shared_rls と database_per_tenant 両方式の DB ACL・RLS・Entra 登録契約試験
 bash scripts/test-edi-local.sh --tenancy-contract
 
-# 2) 2テナント結合・SIGKILL 強制停止・通信断・隔離（Quarantine）試験（14 シナリオ）
+# 2) 2テナント結合・SIGKILL 強制停止・通信断・隔離（Quarantine）試験
 bash scripts/test-edi-local.sh
 
 # 3) Service Bus ブローカー境界・HTTPS 配送 ACK 喪失時再送抑止試験

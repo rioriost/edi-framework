@@ -394,6 +394,103 @@ theorem as2_async_receipt_rejected (headers : Headers)
     ¬ synchronous headers :=
   fun sync => present sync.2.2.2
 
+structure PartnerAgreement where
+  id : String
+  tenant : String
+  sender : String
+  recipient : String
+  fingerprint : String
+  deriving Lean.FromJson
+
+structure PartnerRequest where
+  size : Nat
+  id : String
+  sender : String
+  recipient : String
+  fingerprint : String
+  messageId : String
+  claimedMic : String
+  measuredMic : String
+  orderValid : Bool
+  deriving Lean.FromJson
+
+def partnerTenant : String → Option Tenant
+  | "edi_tenant_a" => some .a
+  | "edi_tenant_b" => some .b
+  | _ => none
+
+def partnerPeer (a : PartnerAgreement) (r : PartnerRequest) : Prop :=
+  r.sender = a.sender ∧ r.recipient = a.recipient ∧ r.fingerprint = a.fingerprint
+
+instance (a : PartnerAgreement) (r : PartnerRequest) : Decidable (partnerPeer a r) :=
+  inferInstanceAs (Decidable (_ ∧ _))
+
+inductive PartnerError where
+  | size | agreement | peer | mic | order
+
+def admitPartner (agreement : Option PartnerAgreement) (r : PartnerRequest)
+    (_tenantHint : Option String) : Except PartnerError Tenant :=
+  if r.size > 20480 then .error .size else
+    match agreement with
+    | none => .error .agreement
+    | some a =>
+      if a.id ≠ r.id then .error .agreement else
+        match partnerTenant a.tenant with
+        | none => .error .agreement
+        | some tenant =>
+          if ¬ partnerPeer a r then .error .peer
+          else if r.claimedMic ≠ r.measuredMic then .error .mic
+          else if r.orderValid then .ok tenant else .error .order
+
+theorem partner_verified_binds_agreement (a : PartnerAgreement) (r : PartnerRequest)
+    (hint : Option String) (t : Tenant) :
+    admitPartner (some a) r hint = .ok t ↔
+      r.size ≤ 20480 ∧ a.id = r.id ∧ partnerTenant a.tenant = some t ∧
+        partnerPeer a r ∧ r.claimedMic = r.measuredMic ∧ r.orderValid = true := by
+  constructor
+  · intro accepted
+    unfold admitPartner at accepted
+    dsimp only at accepted
+    split at accepted
+    · cases accepted
+    next size =>
+      split at accepted
+      · cases accepted
+      next id =>
+        cases tenant : partnerTenant a.tenant with
+        | none => rw [tenant] at accepted; cases accepted
+        | some bound =>
+          rw [tenant] at accepted
+          dsimp only at accepted
+          split at accepted
+          · cases accepted
+          next peer =>
+            split at accepted
+            · cases accepted
+            next mic =>
+              split at accepted
+              next valid =>
+                cases Except.ok.inj accepted
+                exact ⟨Nat.le_of_not_gt size, Decidable.not_not.mp id, rfl,
+                  Decidable.not_not.mp peer, Decidable.not_not.mp mic, valid⟩
+              · cases accepted
+  · rintro ⟨size, id, tenant, peer, mic, valid⟩
+    unfold admitPartner
+    dsimp only
+    rw [if_neg (Nat.not_lt_of_ge size), if_neg (not_not_intro id), tenant]
+    dsimp only
+    rw [if_neg (not_not_intro peer), if_neg (not_not_intro mic), if_pos valid]
+
+theorem partner_hint_has_no_authority (agreement : Option PartnerAgreement) (r : PartnerRequest)
+    (left right : Option String) :
+    admitPartner agreement r left = admitPartner agreement r right := rfl
+
+theorem partner_oversized_rejected (agreement : Option PartnerAgreement) (r : PartnerRequest)
+    (hint : Option String) (over : 20480 < r.size) :
+    admitPartner agreement r hint = .error .size := by
+  unfold admitPartner
+  rw [if_pos over]
+
 inductive Receipt where
   | stored | duplicate | quarantined
   deriving DecidableEq
@@ -549,6 +646,19 @@ private def oracle : List String → Except String Json
     | .error status => toJson status
     | .ok (.edifact, id) => toJson ["edifact", id]
     | .ok (.x12, id) => toJson ["x12", id]
+  | ["as2-agreement", lookup, request, tenantHint] => do
+    let a : Option PartnerAgreement ← Json.parse lookup >>= fromJson?
+    let r : PartnerRequest ← Json.parse request >>= fromJson?
+    let hint : Option String ← Json.parse tenantHint >>= fromJson?
+    let negativeMdn := Json.arr #[toJson r.recipient, toJson r.sender, toJson r.messageId,
+      toJson r.measuredMic, toJson false]
+    return match admitPartner a r hint with
+    | .ok tenant => toJson ["ok", tenant.role, r.id, r.measuredMic]
+    | .error .size => toJson ["size"]
+    | .error .agreement => toJson ["agreement"]
+    | .error .peer => Json.arr #[toJson "peer", negativeMdn]
+    | .error .mic => Json.arr #[toJson "mic", negativeMdn]
+    | .error .order => toJson ["order"]
   | ["as2-receipt", kind, body] => do
     let mdn : Option String ← Json.parse body >>= fromJson?
     let result ← match kind with

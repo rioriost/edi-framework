@@ -15,6 +15,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from quality.check_quality_gates import (  # noqa: E402
+    LEAN_SCOPE,
     RELEASE_GATES,
     TRACEABILITY,
     GateResult,
@@ -369,6 +370,24 @@ jobs:
             with self.subTest(error=error):
                 errors = validate_evidence_manifest_dict(manifest | {"artifacts": changed}, REPO_ROOT)
                 self.assertTrue(any(error in message for message in errors), errors)
+
+    def test_manifest_requires_new_implementation_paths_from_the_lean_scope(self) -> None:
+        existing = build_evidence_manifest(REPO_ROOT, mode="pr", gate_results=[])
+        path = "src/horizondb.rs"
+        inventory_path = REPO_ROOT / LEAN_SCOPE
+        inventory = loads_strict_json(inventory_path.read_bytes())
+        inventory["contracts"]["database-connection"] = ["Database connection inputs", path]
+        read_bytes = pathlib.Path.read_bytes
+
+        def fixture_bytes(file: pathlib.Path) -> bytes:
+            return canonical_json_bytes(inventory) if file == inventory_path else read_bytes(file)
+
+        with patch.object(pathlib.Path, "read_bytes", fixture_bytes):
+            changed = build_evidence_manifest(REPO_ROOT, mode="pr", gate_results=[])
+            source = next(item for item in changed["artifacts"] if item["path"] == path)
+            self.assertEqual(source["sha256"], sha256_hex((REPO_ROOT / path).read_bytes()))
+            errors = validate_evidence_manifest_dict(changed | {"artifacts": existing["artifacts"]}, REPO_ROOT)
+            self.assertIn(f"manifest is missing required artifacts: {path}", errors)
 
     def test_manifest_rejects_revision_and_dirty_status_mismatches(self) -> None:
         manifest = build_evidence_manifest(REPO_ROOT, mode="pr", gate_results=[])

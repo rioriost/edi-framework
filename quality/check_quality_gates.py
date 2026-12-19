@@ -460,11 +460,15 @@ def validate_evidence_manifest_dict(manifest: dict[str, Any], root: pathlib.Path
                 if manifest["lean_scope"] != measured_scope:
                     errors.append("lean_scope does not match required and executed contract coverage")
 
+    try:
+        tracked = tracked_evidence_artifacts(root)
+    except (OSError, ValueError) as exc:
+        errors.append(f"invalid Lean eligibility inventory: {exc}")
+        return errors
     artifacts = manifest.get("artifacts", [])
     if not isinstance(artifacts, list) or not artifacts:
         errors.append("artifacts must be a non-empty list")
     else:
-        tracked = dict(TRACKED_EVIDENCE_ARTIFACTS)
         seen = set()
         for item in artifacts:
             if not isinstance(item, dict) or set(item) != {"path", "sha256", "byte_length", "role"}:
@@ -766,13 +770,15 @@ def check_invariants_traceability(root: pathlib.Path) -> list[str]:
     return errors
 
 
-def read_lean_contracts(root: pathlib.Path) -> set[str]:
+def read_lean_contracts(root: pathlib.Path) -> dict[str, tuple[str, ...]]:
     inventory: Any = loads_strict_json((root / LEAN_SCOPE).read_bytes())
     if not isinstance(inventory, dict) or set(inventory) != {"contracts", "external_evidence"}:
         raise ValueError("Lean scope must define contracts and external evidence boundaries")
     contracts, external = inventory["contracts"], inventory["external_evidence"]
     if not isinstance(contracts, dict) or not contracts:
         raise ValueError("Lean scope requires an independent nonempty contract inventory")
+    sources: dict[str, tuple[str, ...]] = {}
+    resolved_root = root.resolve()
     for name, entry in contracts.items():
         if (
             not LEAN_CONTRACT_ID.fullmatch(name) or not isinstance(entry, list) or len(entry) < 2
@@ -781,13 +787,18 @@ def read_lean_contracts(root: pathlib.Path) -> set[str]:
             raise ValueError(f"Lean scope contract {name!r} requires a description and implementation paths")
         for value in entry[1:]:
             path = pathlib.Path(value)
-            if path.is_absolute() or ".." in path.parts or not (root / path).is_file():
+            file = resolved_root / path
+            if (
+                path.is_absolute() or ".." in path.parts or path.as_posix() != value
+                or not file.is_file() or file.resolve() != file
+            ):
                 raise ValueError(f"Lean scope contract {name} has missing or invalid implementation path {value}")
+        sources[name] = tuple(entry[1:])
     if not isinstance(external, dict) or not external or not all(
         isinstance(reason, str) and reason.strip() for reason in external.values()
     ):
         raise ValueError("Lean scope must justify external evidence boundaries")
-    return set(contracts)
+    return sources
 
 
 def check_lean_traceability(root: pathlib.Path) -> list[str]:
@@ -798,7 +809,7 @@ def check_lean_traceability(root: pathlib.Path) -> list[str]:
     except (OSError, ValueError) as exc:
         errors.append(f"invalid Lean eligibility inventory: {exc}")
     else:
-        if missing := scope.keys() - required:
+        if missing := scope.keys() - required.keys():
             errors.append(f"Lean proofs or traces outside the reviewed inventory: {', '.join(sorted(missing))}")
     if len(scope) != len(INVARIANT_COVERAGE) + len(POSTGRES_COVERAGE) + len(RUNTIME_COVERAGE):
         errors.append("Lean coverage contract IDs must be distinct across gate groups")
@@ -836,40 +847,14 @@ TRACKED_EVIDENCE_ARTIFACTS: list[tuple[str, str]] = [
     ("spec/lean/LocalGovernance.lean", "formal_spec"),
     ("spec/tla/LocalEdi.tla", "formal_spec"),
     ("spec/tla/LocalEdiProgress.tla", "formal_spec"),
-    ("src/domain.rs", "product_source"),
     ("src/lib.rs", "product_source"),
-    ("src/deployment_profile.rs", "product_source"),
-    ("src/tenancy.rs", "product_source"),
-    ("src/broker.rs", "product_source"),
-    ("labs/p3/recovery/derive_checkpoints.py", "product_source"),
-    ("labs/p3/recovery/project_suppression.py", "product_source"),
-    ("labs/p3/recovery/verify_recovery.py", "product_source"),
-    ("labs/p3/edi-ha/watch.py", "product_source"),
-    ("labs/p3/edi-ha/qualify.py", "product_source"),
-    ("labs/p3/edi-ha/inventory.py", "product_source"),
-    ("labs/p3/audit/verify_audit.py", "product_source"),
-    ("labs/p3/audit/export/reconcile_blob.py", "product_source"),
-    ("labs/p3/audit-worm/scripts/probe.py", "product_source"),
-    ("labs/p3/release/verify_release.py", "product_source"),
-    ("labs/p3/release/verify_attested_release.py", "product_source"),
-    ("src/as2_mdn.rs", "product_source"),
-    ("src/capacity_trace.rs", "product_source"),
-    ("src/bin/edi-collect-capacity.rs", "product_source"),
-    ("src/bin/edi-check-capacity.rs", "product_source"),
     ("src/bin/edi-check-release-readiness.rs", "product_source"),
-    ("src/bin/edi-r12-apply.rs", "product_source"),
     ("src/bin/edi-r12-load.rs", "product_source"),
     ("quality/sort_r12_logs.py", "product_source"),
     ("quality/r12_wal_sample.sql", "product_source"),
     ("quality/r12_wal_delta.py", "product_source"),
     ("src/bin/edi-local-gateway.rs", "product_source"),
     ("src/bin/edi-p2-apply.rs", "product_source"),
-    ("src/bin/edi_local_gateway/as2.rs", "product_source"),
-    ("src/pipeline.rs", "product_source"),
-    ("src/raw.rs", "product_source"),
-    ("src/p4_protocol.rs", "product_source"),
-    ("src/p5_graph_ai.rs", "product_source"),
-    ("src/p6_readiness.rs", "product_source"),
     ("tests/p4_p5_acceptance.rs", "property_test"),
     ("tests/release_readiness_cli.rs", "property_test"),
     ("tests/local_edi/as2_mdn.rs", "property_test"),
@@ -879,6 +864,9 @@ TRACKED_EVIDENCE_ARTIFACTS: list[tuple[str, str]] = [
     ("tests/lean_support/mod.rs", "property_test"),
     ("tests/test_lean_recovery.py", "property_test"),
     ("tests/test_lean_audit_evidence.py", "property_test"),
+    ("tests/test_lean_audit_checkpoint.py", "property_test"),
+    ("tests/test_lean_audit_notices.py", "property_test"),
+    ("tests/test_lean_credential_expiry.py", "property_test"),
     ("tests/local_edi/capacity.rs", "property_test"),
     ("tests/local_edi/https.rs", "property_test"),
     ("exercises/p3-pitr/tests.rs", "property_test"),
@@ -893,7 +881,6 @@ TRACKED_EVIDENCE_ARTIFACTS: list[tuple[str, str]] = [
     (str(LEAN_SCOPE), "quality_policy"),
     ("quality/evidence-manifest.schema.json", "quality_policy"),
     ("db/migrations/_0001_edi_schema.sql", "sql_migration"),
-    ("db/migrations/0001_local_edi.sql", "sql_migration"),
     ("db/migrations/0002_r12_ready_inbox.sql", "sql_migration"),
     *[(f"spec/lean/{name}", "formal_spec") for name in PROOFS if name not in {
         "LocalOrder.lean", "LocalLedger.lean", "LocalGovernance.lean",
@@ -902,6 +889,14 @@ TRACKED_EVIDENCE_ARTIFACTS: list[tuple[str, str]] = [
         case.split("::", 1)[0] for case in RUNTIME_TRACE_CASES if case.startswith("tests/")
     })],
 ]
+
+
+def tracked_evidence_artifacts(root: pathlib.Path) -> dict[str, str]:
+    sources = {path for paths in read_lean_contracts(root).values() for path in paths}
+    artifacts = dict(TRACKED_EVIDENCE_ARTIFACTS)
+    for path in sorted(sources):
+        artifacts.setdefault(path, "sql_migration" if path.startswith("db/migrations/") else "product_source")
+    return artifacts
 
 
 def _cmd_stdout(cmd: list[str], cwd: pathlib.Path) -> str:
@@ -972,7 +967,7 @@ def build_evidence_manifest(
         })
 
     artifacts: list[dict[str, Any]] = []
-    for rel_path, role in TRACKED_EVIDENCE_ARTIFACTS:
+    for rel_path, role in tracked_evidence_artifacts(root).items():
         full = root / rel_path
         raw = full.read_bytes()
         artifacts.append(

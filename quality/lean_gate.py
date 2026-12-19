@@ -341,6 +341,14 @@ PROOFS = {
             (values headers "content-encoding").isEmpty = false → orderFormat headers = none""",
         "as2_async_receipt_rejected": """∀ headers : Headers,
             values headers "receipt-delivery-option" ≠ [] → ¬ synchronous headers""",
+        "partner_verified_binds_agreement": """∀ (a : PartnerAgreement) (r : PartnerRequest)
+            (hint : Option String) (t : Tenant), admitPartner (some a) r hint = .ok t ↔
+            r.size ≤ 20480 ∧ a.id = r.id ∧ partnerTenant a.tenant = some t ∧
+            partnerPeer a r ∧ r.claimedMic = r.measuredMic ∧ r.orderValid = true""",
+        "partner_hint_has_no_authority": """∀ (agreement : Option PartnerAgreement) (r : PartnerRequest)
+            (left right : Option String), admitPartner agreement r left = admitPartner agreement r right""",
+        "partner_oversized_rejected": """∀ (agreement : Option PartnerAgreement) (r : PartnerRequest)
+            (hint : Option String), 20480 < r.size → admitPartner agreement r hint = .error PartnerError.size""",
         "as2_positive_response_iff": """∀ (result : Except ReceiptFailure (Receipt × Option String)) (mdn : String),
             receiptResponse result = (200, some mdn) ↔
             result = .ok (.stored, some mdn) ∨ result = .ok (.duplicate, some mdn)""",
@@ -352,6 +360,93 @@ PROOFS = {
             tenant = boundTenant ∧ recipient = boundRecipient ∧
               mdnIdentifiers sender originalId responseId ∧
               headers = mdnHeaderValues sender recipient responseId""",
+    },
+    "LocalAuditCheckpoint.lean": {
+        "issue_iff": """∀ (hash : Digest) (s : Seal) (o : Observation) (out : Checkpoint),
+            issue hash s o = some out ↔
+            ClosedPrefix s o ∧ out.target = s.target ∧ Rebuilt hash o s.batchIds out.batches""",
+        "issued_exact_scope": """∀ (hash : Digest) (s : Seal) (o : Observation) (out : Checkpoint),
+            issue hash s o = some out →
+            o.targets = [s.target] ∧ out.target = s.target ∧
+            out.batches.map BatchMetadata.batchId = s.batchIds ∧
+            (o.batches.map Attestation.batchId).Nodup ∧
+            (∀ id, id ∈ s.batchIds ↔ ∃ b ∈ o.batches, b.batchId = id)""",
+        "issued_exact_membership": """∀ (hash : Digest) (s : Seal) (o : Observation) (out : Checkpoint),
+            issue hash s o = some out →
+            o.source.length = s.sourceEvents ∧ o.memberships.length = s.sourceEvents ∧
+            (o.source.map SourceRow.key).Nodup ∧ (o.memberships.map Membership.key).Nodup ∧
+            (∀ m ∈ o.memberships, m.batchId ∈ s.batchIds) ∧
+            (∀ k, (∃ r ∈ o.source, r.key = k) ↔ ∃ m ∈ o.memberships, m.key = k)""",
+        "issued_batch_evidence": """∀ (hash : Digest) (s : Seal) (o : Observation) (out : Checkpoint),
+            issue hash s o = some out →
+            ∀ b ∈ out.batches,
+              let rows := nativeRows o b.batchId
+              let raw := batchBytes b.batchId rows
+              1 ≤ rows.length ∧ rows.length ≤ 100 ∧ b.size = raw.utf8ByteSize ∧ b.size < 64 * 1024 ∧
+                hash raw = some b.sha256 ∧
+                ∃ a ∈ o.batches, a.batchId = b.batchId ∧ a.recordsMatch = true ∧ a.verifiedSha256 = some b.sha256""",
+        "issue_rejects_extended_prefix": """∀ (hash : Digest) (s : Seal) (o : Observation) (out : Checkpoint)
+            (batches : List Attestation) (source : List SourceRow) (members : List Membership),
+            issue hash s o = some out → (batches ≠ [] ∨ source ≠ [] ∨ members ≠ []) →
+            issue hash s { o with
+              batches := o.batches ++ batches
+              source := o.source ++ source
+              memberships := o.memberships ++ members } = none""",
+    },
+    "LocalAuditNotices.lean": {
+        "reconciliation_observation_admitted_iff": """∀ x : Observation,
+            observationError x = none ↔ ObservationAdmitted x""",
+        "reconciliation_anomaly_alert_iff": """∀ x : Observation,
+            evaluate x = .anomaly ↔ ObservationAdmitted x ∧ HasAnomaly x.counts""",
+        "reconciliation_backlog_alert_iff": """∀ x : Observation,
+            evaluate x = .overdue ↔ ObservationAdmitted x ∧ ¬ HasAnomaly x.counts ∧ BacklogOverdue x""",
+        "reconciliation_healthy_iff": """∀ x : Observation,
+            evaluate x = .healthy ↔ ObservationAdmitted x ∧ ¬ HasAnomaly x.counts ∧ ¬ BacklogOverdue x""",
+        "stage_repeated_alert_preserves_identity": """∀ (state : StageState) (s : Sample) (n : Notice),
+            s.status = "alert" → AuditReason s.reason →
+            (∀ t, state.lastSample = some t → t < s.started) →
+            n ∈ state.notices → n.reason = s.reason → n.closed = none →
+            stage state s = .ok ⟨some s.started, closeNotices state.notices s⟩ ∧
+              n ∈ closeNotices state.notices s""",
+        "settle_replay_preserves_receipt": """∀ (inbox : Inbox) (d : Delivery) (prior : Receipt),
+            deliveryAdmitted d = true → d.utc = true → inbox.scope = some d.scope →
+            inbox.rows.find? (fun r => r.id == d.receipt.id) = some prior →
+            prior.reason = d.receipt.reason → settle inbox d = .ok ("duplicate", inbox)""",
+        "settle_conflicting_content_rejected": """∀ (inbox : Inbox) (d : Delivery) (prior : Receipt),
+            deliveryAdmitted d = true → d.utc = true → inbox.scope = some d.scope →
+            inbox.rows.find? (fun r => r.id == d.receipt.id) = some prior →
+            prior.reason ≠ d.receipt.reason → settle inbox d = .error "broker_notice_conflict" """,
+        "settle_fresh_stores_exact_receipt": """∀ (inbox : Inbox) (d : Delivery),
+            deliveryAdmitted d = true → d.utc = true → (inbox.scope = none ∨ inbox.scope = some d.scope) →
+            inbox.rows.find? (fun r => r.id == d.receipt.id) = none →
+            settle inbox d = .ok ("stored", ⟨some d.scope, inbox.rows ++ [d.receipt]⟩)""",
+        "monitor_receipt_binding_iff": """∀ (inbox : MonitorInbox) (expected : Receipt),
+            checkMonitorReceipt inbox expected = .ok () ↔
+            inbox.available = true ∧ inbox.actual = some inbox.expected ∧
+            inbox.rows.filter (fun r => r.id == expected.id) = [expected]""",
+        "sql_receipt_binding_iff": """∀ (sql : SqlReceipt) (expected : Receipt),
+            checkSqlReceipt sql expected = .ok () ↔
+            0 < sql.bytes ∧ sql.bytes ≤ 4096 ∧ sql.actualDigest = sql.expectedDigest ∧
+            sql.actual = ⟨1, sql.expectedQueue, expected⟩""",
+        "verified_ack_requires_exact_receipt": """∀ x : AckInput,
+            verifyAck x = .ok () ↔ IndependentSigner x ∧ AckIdentity x ∧ checkReceipt x = .ok () ∧
+            x.signatureAccepted = true ∧ AckTimeline x""",
+    },
+    "LocalCredentialExpiry.lean": {
+        "stale_observation_iff": """∀ x : ExpiryRequest, checkRequest x = .error .staleObservation ↔
+            (1 ≤ x.warnDays ∧ 1 ≤ x.maxAgeHours) ∧ pinSyntax x.expectedPin = true ∧
+            x.observedAt ≤ x.asOf ∧ ¬ x.asOf - x.observedAt ≤ x.maxAgeHours * 3600""",
+        "pinned_dates_iff": """∀ (pin : String) (evidence : Intake) (dates : LeafDates),
+            pinnedDates pin evidence = .ok dates ↔ PinnedLeaf pin evidence dates""",
+        "expiry_admissible_iff": """∀ (x : ExpiryRequest) (evidence : Intake) (dates : LeafDates),
+            expiryDates x evidence = .ok dates ↔
+            RequestBounds x ∧ PinnedLeaf x.expectedPin evidence dates ∧
+            dates.notBefore < dates.notAfter ∧ dates.notBefore ≤ x.observedAt""",
+        "expiry_decision_iff": """∀ (x : ExpiryRequest) (evidence : Intake) (result : ExpiryDecision),
+            decideExpiry x evidence = .ok result ↔
+            ∃ dates : LeafDates, RequestBounds x ∧ PinnedLeaf x.expectedPin evidence dates ∧
+            dates.notBefore < dates.notAfter ∧ dates.notBefore ≤ x.observedAt ∧
+            result.notAfter = dates.notAfter ∧ ExpiryWindow x result.notAfter result.status""",
     },
     "LocalRecovery.lean": {
         "recovery_targets_iff": """∀ (limits : Limits) (incident commit ack : Int),
@@ -516,6 +611,7 @@ AS2_MDN_TEST = "src/as2_mdn.rs::as2_mdn::tests::lean_as2_mdn_metadata_matches"
 AS2_HEADERS_TEST = "src/bin/edi_local_gateway/as2.rs::as2::tests::lean_as2_gateway_headers_match"
 AS2_RECEIPTS_TEST = "src/bin/edi_local_gateway/as2.rs::as2::tests::lean_as2_gateway_receipts_match"
 AS2_IDS_TEST = "tests/lean_admission.rs::lean_as2_admission_ids_match"
+AS2_AGREEMENT_TEST = "tests/lean_admission.rs::lean_as2_partner_agreement_matches"
 RECOVERY_TEST = "tests/lean_recovery.rs::lean_recovery_evidence_matches_python"
 SUPPRESSION_TEST = "tests/lean_recovery.rs::lean_sql_suppression_projection_matches_python"
 CAPACITY_CLAIM_TEST = "tests/lean_capacity_evidence.rs::lean_capacity_worker_claim_scope_matches_postgres"
@@ -525,6 +621,9 @@ CAPACITY_RECONCILE_TEST = "tests/lean_capacity_evidence.rs::lean_capacity_collec
 CAPACITY_PREFIX_TEST = "tests/lean_capacity_evidence.rs::lean_capacity_driver_prefix_matches_rust"
 CAPACITY_PREFLIGHT_TEST = "tests/lean_capacity_evidence.rs::lean_capacity_worker_inputs_match_rust"
 AUDIT_EVIDENCE_TEST = "tests/lean_audit_evidence.rs::lean_audit_evidence_matches_python"
+AUDIT_CHECKPOINT_TEST = "tests/lean_audit_checkpoint.rs::lean_audit_checkpoint_matches_python"
+AUDIT_NOTICES_TEST = "tests/lean_audit_notices.rs::lean_audit_notices_matches_python"
+CREDENTIAL_EXPIRY_TEST = "tests/lean_credential_expiry.rs::lean_credential_expiry_matches_python"
 POSTGRES_EXTRA_TRACES = {
     CAPACITY_CLAIM_TEST: (r"Lean/PostgreSQL: ([1-9][0-9]{0,8}) matched capacity worker claim cohorts\.", 4),
 }
@@ -550,6 +649,7 @@ RUNTIME_TRACE_CASES = {
     AS2_HEADERS_TEST: ("AS2 admission", 71),
     AS2_RECEIPTS_TEST: ("AS2 receipt", 12),
     AS2_IDS_TEST: ("AS2 IDs", 26),
+    AS2_AGREEMENT_TEST: ("AS2 partner agreement", 192),
     RECOVERY_TEST: ("recovery evidence", 129),
     SUPPRESSION_TEST: ("SQL suppression projection", 61),
     CAPACITY_FRAMING_TEST: ("capacity collector row framing", 33),
@@ -558,6 +658,9 @@ RUNTIME_TRACE_CASES = {
     CAPACITY_PREFIX_TEST: ("capacity driver key prefix", 72),
     CAPACITY_PREFLIGHT_TEST: ("capacity worker input preflight", 70),
     AUDIT_EVIDENCE_TEST: ("audit evidence", 99),
+    AUDIT_CHECKPOINT_TEST: ("audit checkpoint", 85),
+    AUDIT_NOTICES_TEST: ("audit notice", 80),
+    CREDENTIAL_EXPIRY_TEST: ("credential expiry", 78),
 }
 TRACE_CASES = CORE_TRACE_CASES.keys() | RUNTIME_TRACE_CASES.keys()
 
@@ -688,6 +791,10 @@ RUNTIME_COVERAGE = {
         "LocalAdmission.as2_async_receipt_rejected", "LocalAdmission.as2_positive_response_iff",
         "LocalAdmission.as2_quarantined_no_receipt", "LocalAdmission.as2_mdn_headers_iff",
     ), (AS2_HEADERS_TEST, AS2_IDS_TEST, AS2_RECEIPTS_TEST, AS2_MDN_TEST)),
+    "as2-partner-agreement": ((
+        "LocalAdmission.partner_verified_binds_agreement", "LocalAdmission.partner_hint_has_no_authority",
+        "LocalAdmission.partner_oversized_rejected",
+    ), (AS2_AGREEMENT_TEST,)),
     "p3-checkpoint-and-suppression": ((
         "LocalRecovery.four_system_prefix_is_shortest", "LocalRecovery.derived_prefix_requires_nonempty_verified_counts",
         "LocalRecovery.reconciliation_requires_fences_and_prefix", "LocalRecovery.resumption_requires_fresh_dispatch",
@@ -713,6 +820,29 @@ RUNTIME_COVERAGE = {
         "LocalAuditEvidence.audit_accepts_iff", "LocalAuditEvidence.audit_aligned_same_count",
         "LocalAuditEvidence.inventory_exact_membership_iff", "LocalAuditEvidence.retention_elapsed_iff",
     ), (AUDIT_EVIDENCE_TEST,)),
+    "p3-audit-checkpoint-issuance": ((
+        "LocalAuditCheckpoint.issue_iff", "LocalAuditCheckpoint.issued_exact_scope",
+        "LocalAuditCheckpoint.issued_exact_membership", "LocalAuditCheckpoint.issued_batch_evidence",
+        "LocalAuditCheckpoint.issue_rejects_extended_prefix",
+    ), (AUDIT_CHECKPOINT_TEST,)),
+    "p3-audit-reconciliation-health": ((
+        "LocalAuditNotices.reconciliation_observation_admitted_iff",
+        "LocalAuditNotices.reconciliation_anomaly_alert_iff", "LocalAuditNotices.reconciliation_backlog_alert_iff",
+        "LocalAuditNotices.reconciliation_healthy_iff",
+    ), (AUDIT_NOTICES_TEST,)),
+    "p3-audit-notification-deduplication": ((
+        "LocalAuditNotices.stage_repeated_alert_preserves_identity",
+        "LocalAuditNotices.settle_replay_preserves_receipt", "LocalAuditNotices.settle_conflicting_content_rejected",
+        "LocalAuditNotices.settle_fresh_stores_exact_receipt",
+    ), (AUDIT_NOTICES_TEST,)),
+    "p3-audit-oncall-receipt-binding": ((
+        "LocalAuditNotices.monitor_receipt_binding_iff", "LocalAuditNotices.sql_receipt_binding_iff",
+        "LocalAuditNotices.verified_ack_requires_exact_receipt",
+    ), (AUDIT_NOTICES_TEST,)),
+    "p3-partner-certificate-expiry": ((
+        "LocalCredentialExpiry.stale_observation_iff", "LocalCredentialExpiry.pinned_dates_iff",
+        "LocalCredentialExpiry.expiry_admissible_iff", "LocalCredentialExpiry.expiry_decision_iff",
+    ), (CREDENTIAL_EXPIRY_TEST,)),
     "p3-release-evidence": ((
         "LocalAuditEvidence.release_accepts_iff", "LocalAuditEvidence.accepted_release_exact_target",
         "LocalAuditEvidence.attested_accepts_iff", "LocalAuditEvidence.attested_preview_binds_selection",
