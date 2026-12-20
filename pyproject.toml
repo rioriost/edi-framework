@@ -1,6 +1,6 @@
 [project]
 name = "edi-framework-quality"
-version = "1.0.0"
+version = "1.0.1"
 description = "Python verification, adapter, and quality-gate tooling configuration for edi-framework"
 requires-python = ">=3.11"
 license = { text = "MIT" }

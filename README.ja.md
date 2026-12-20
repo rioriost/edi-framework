@@ -7,7 +7,7 @@
 
 本リポジトリは、**Azure HorizonDB（PostgreSQL 17 互換マネージド DB）** をトランザクション正本（System of Record）として、高信頼・閉域・マルチテナント対応の EDI（電子データ交換）システムを構築するためのリファレンスフレームワークです。
 
-> **フレームワークの仮リリース：ソースの評価用であり、本番配備ではありません**
+> **[フレームワーク仮リリース v1.0.1](https://github.com/rioriost/edi-framework/releases/tag/v1.0.1)：ソースの評価用であり、本番配備ではありません**
 >
 > P0〜P6 の参照実装は、Azure サブスクリプションやディスク暗号化セット（DES）なしで、使い捨ての PostgreSQL 17 と合成データを使って評価できます。HorizonDB の 60 分容量目標（R12）は未実証です。明示的に有効化したループバックの `/as2` は限定プロファイルの署名付き同期受領に対応します。本番ゲートウェイへの組み込みと取引先との相互運用試験は別途必要です。[仮リリースと本番導入の条件](docs/admin/04-protocols-ai-and-release-governance.md#フレームワークの仮リリース)を参照してください。
 
@@ -51,7 +51,7 @@
 ### 設計原典・ADR・実機検証記録
 - **[基本設計書 v0.4](docs/horizondb-edi-design.md)** / **[アーキテクチャ説明資料 (PPTX)](docs/horizondb-edi-architecture.pptx)**
 - **[Database-per-Tenant Stamp アーキテクチャ ADR](docs/edi-horizondb-database-per-tenant.md)**
-- **[Azure 配備・実機検証計画および証跡一覧](.azure/deployment-plan.md)** / **[開発セッション引継ぎ記録](HANDOFF.md)**
+- **[Azure 配備・実機検証計画および証跡一覧](https://github.com/rioriost/edi-framework/blob/v1.0.1/.azure/deployment-plan.md)**（リポジトリのみ。ソースアーカイブには含みません） / **[開発セッション引継ぎ記録](HANDOFF.md)**
 
 ---
 
@@ -59,7 +59,7 @@
 
 ```text
 .
-├── Cargo.toml                         # Rust パッケージ定義 (v1.0.0, MIT License)
+├── Cargo.toml                         # Rust パッケージ定義 (v1.0.1, MIT License)
 ├── LICENSE                            # MIT ライセンス全文
 ├── README.md                          # 管理者向け README (English)
 ├── README.ja.md                       # 管理者向け README (日本語)

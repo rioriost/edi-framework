@@ -1,6 +1,6 @@
 [package]
 name = "edi-local"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 description = "High-assurance multi-tenant B2B EDI reference framework (Rust, PostgreSQL 17 / Azure HorizonDB, Lean 4, TLA+)"
 license = "MIT"

@@ -7,7 +7,7 @@
 
 A formally specified reference framework for building high-assurance, zero-trust, multi-tenant B2B Electronic Data Interchange (EDI) systems backed by **Azure HorizonDB (PostgreSQL 17-compatible managed database)** as the transactional System of Record.
 
-> **Framework prerelease: source evaluation, not a production deployment**
+> **[Framework prerelease v1.0.1](https://github.com/rioriost/edi-framework/releases/tag/v1.0.1): source evaluation, not a production deployment**
 >
 > The P0–P6 reference implementation can be evaluated with disposable PostgreSQL 17 and synthetic data, without an Azure subscription or a Disk Encryption Set (DES). The 60-minute HorizonDB capacity target (R12) is not yet qualified. The opt-in loopback `/as2` route issues signed synchronous receipts for a limited profile; production gateway integration and partner interoperability testing are still required. See the [prerelease and production requirements](docs/admin/en/04-protocols-ai-and-release-governance.md#framework-prerelease).
 
@@ -51,7 +51,7 @@ Administrators building and operating an EDI system with this framework should c
 ### Design Specifications, ADRs & Verification Records
 - **[Core Architecture Specification v0.4](docs/horizondb-edi-design.md)** / **[Architecture Deck (PPTX)](docs/horizondb-edi-architecture.pptx)**
 - **[Database-per-Tenant Stamp Architecture ADR](docs/edi-horizondb-database-per-tenant.md)**
-- **[Azure Deployment & Live Verification Evidence Plan](.azure/deployment-plan.md)** / **[Engineering Handoff Log](HANDOFF.md)**
+- **[Azure Deployment & Live Verification Evidence Plan](https://github.com/rioriost/edi-framework/blob/v1.0.1/.azure/deployment-plan.md)** (repository only; not in source archives) / **[Engineering Handoff Log](HANDOFF.md)**
 
 ---
 
@@ -59,7 +59,7 @@ Administrators building and operating an EDI system with this framework should c
 
 ```text
 .
-├── Cargo.toml                         # Rust package manifest (v1.0.0, MIT License)
+├── Cargo.toml                         # Rust package manifest (v1.0.1, MIT License)
 ├── LICENSE                            # Full MIT License text
 ├── README.md                          # Administrator README (English)
 ├── README.ja.md                       # Administrator README (Japanese)
