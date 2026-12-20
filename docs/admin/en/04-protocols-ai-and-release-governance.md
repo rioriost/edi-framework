@@ -226,6 +226,16 @@ The percentage is contract-family coverage, not path coverage or a proof of all 
 
 A prerelease distributes the P0–P6 reference source, IaC examples, and verification instructions for evaluation. The [local quickstart](../../../README.md#quickstart-full-local-verification-suite) uses disposable PostgreSQL 17 and synthetic data; it does not need Azure or a Disk Encryption Set (DES).
 
+From the repository root at the clean commit that passed nightly, use the manifest SHA-256 obtained separately from the trusted runner. Choose a new output directory **outside** the checkout whose parent already exists:
+
+```bash
+python3 -B -m quality.package_framework_prerelease \
+  --evidence-dir "$EVIDENCE_DIR" --manifest-sha256 "$MANIFEST_SHA256" \
+  --output-dir "$OUTPUT_DIR"
+```
+
+The command bundles the source, verified nightly manifest and gate logs, `prerelease.json`, and `SHA256SUMS`. It does not publish or run the quickstart. Before distributing, check `SHA256SUMS` (`sha256sum -c` on Linux or `shasum -a 256 -c` on macOS) and run the quickstart from the extracted source without Git metadata.
+
 - Mark the distribution as a prerelease. Record its source commit and archive SHA-256, the commit and manifest SHA-256 of the passing nightly evidence, and the known limitations. Verify the evidence against its own clean commit. If it predates documentation-only edits, identify both commits and confirm no executable code, dependencies, configuration, IaC, or test definitions differ. Do not report that the later commit itself ran those checks.
 - Mark the managed HorizonDB R12 run as **not verified** until measured. The R12 Bastion lab's approved DES inputs are required to run that design, not to distribute the source. No lab admission check or production guardrail is waived by a prerelease. Do not interpret local tests or results from an earlier lab as current Azure capacity, live partner interoperability, or permission to deploy.
 

@@ -6,7 +6,9 @@ from __future__ import annotations
 import pathlib
 import subprocess
 import sys
+import tarfile
 import tempfile
+from typing import Any
 import unittest
 from unittest.mock import patch
 
@@ -40,6 +42,7 @@ from quality.check_quality_gates import (  # noqa: E402
 from quality.lean_gate import (  # noqa: E402
     AI_TEST, GRAPH_TEST, RUNTIME_TRACE_CASES, check_lean_log, execution_name, proof_names,
 )
+from quality.package_framework_prerelease import package_prerelease  # noqa: E402
 from quality.r12_wal_delta import summarize as summarize_wal  # noqa: E402
 from quality.run_quality_gates import duplication_report  # noqa: E402
 from quality.shared_helpers import (  # noqa: E402
@@ -70,6 +73,87 @@ LEAN_RUNTIME_LOG = "\n".join(
     f"test {execution_name(test)} ... ok\nLean/Rust: {count} matched {name} vectors."
     for test, (name, count) in RUNTIME_TRACE_CASES.items()
 )
+NIGHTLY_LEAN_LOGS = {
+    "lean_proofs": "\n".join(f"Lean proof verified: {name}" for name in proof_names()),
+    "postgres_trace": LEAN_TRACE_LOG,
+    "lean_runtime_trace": LEAN_RUNTIME_LOG,
+}
+
+
+def write_nightly_fixture(directory: pathlib.Path) -> dict[str, Any]:
+    results: list[GateResult] = []
+    for gate in sorted(RELEASE_GATES):
+        log = NIGHTLY_LEAN_LOGS.get(gate, f"executed {gate}\n").encode()
+        (directory / f"{gate}.log").write_bytes(log)
+        results.append({
+            "gate_id": gate, "command": ["test"], "status": "passed",
+            "summary": "exit 0", "log_sha256": sha256_hex(log),
+        })
+    manifest = build_evidence_manifest(REPO_ROOT, mode="nightly", gate_results=results)
+    atomic_write_json(directory / "manifest.json", manifest)
+    return manifest
+
+
+class FrameworkPrereleaseTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+        self.patch_checkout = self.enterContext(patch(
+            "quality.check_quality_gates.evidence_checkout", return_value=(self.commit, False),
+        ))
+        self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.evidence = self.root / "nightly"
+        self.evidence.mkdir()
+        self.manifest = write_nightly_fixture(self.evidence)
+        self.pin = sha256_hex((self.evidence / "manifest.json").read_bytes())
+        self.output = self.root / "release"
+
+    def test_packages_exact_source_and_pinned_logs_reproducibly(self) -> None:
+        package_prerelease(REPO_ROOT, self.evidence, self.pin, self.output)
+        metadata = loads_strict_json((self.output / "prerelease.json").read_bytes())
+        self.assertEqual(metadata["source_commit"], self.commit)
+        self.assertEqual(metadata["lean_scope"], self.manifest["lean_scope"])
+        self.assertEqual(metadata["nightly_evidence"]["manifest_sha256"], self.pin)
+
+        with tarfile.open(self.output / metadata["source_archive"]) as source, tarfile.open(
+            self.output / metadata["nightly_evidence"]["bundle"],
+        ) as evidence:
+            self.assertEqual(source.pax_headers["comment"], self.commit)
+            self.assertIn("edi-framework/README.md", source.getnames())
+            self.assertNotIn("edi-framework/.git", source.getnames())
+            self.assertEqual(set(evidence.getnames()), {"manifest.json", *(f"{gate}.log" for gate in RELEASE_GATES)})
+            for entry in evidence:
+                payload = evidence.extractfile(entry)
+                assert payload is not None
+                with payload:
+                    self.assertEqual(payload.read(), (self.evidence / entry.name).read_bytes())
+
+        lines = (self.output / "SHA256SUMS").read_text().splitlines()
+        checksums = {name: digest for digest, name in (line.split("  ", 1) for line in lines)}
+        self.assertEqual(set(checksums), {metadata["source_archive"], metadata["nightly_evidence"]["bundle"],
+                                         "prerelease.json"})
+        for name, expected in checksums.items():
+            self.assertEqual(sha256_hex((self.output / name).read_bytes()), expected)
+        with self.assertRaises(FileExistsError):
+            package_prerelease(REPO_ROOT, self.evidence, self.pin, self.output)
+        repeated = self.root / "repeated"
+        package_prerelease(REPO_ROOT, self.evidence, self.pin, repeated)
+        for name in (*checksums, "SHA256SUMS"):
+            self.assertEqual((self.output / name).read_bytes(), (repeated / name).read_bytes())
+
+    def test_rejects_unqualified_candidates_without_leaving_output(self) -> None:
+        with self.assertRaisesRegex(ValueError, "SHA-256 does not match the release pin"):
+            package_prerelease(REPO_ROOT, self.evidence, "0" * 64, self.output)
+        self.patch_checkout.return_value = ("0" * 40, False)
+        with self.assertRaisesRegex(ValueError, "git_commit does not match"):
+            package_prerelease(REPO_ROOT, self.evidence, self.pin, self.output)
+        self.patch_checkout.return_value = (self.commit, True)
+        with self.assertRaisesRegex(ValueError, "git_tree_dirty does not match"):
+            package_prerelease(REPO_ROOT, self.evidence, self.pin, self.output)
+        self.patch_checkout.return_value = (self.commit, False)
+        (self.evidence / "lean_proofs.log").write_bytes(b"tampered\n")
+        with self.assertRaisesRegex(ValueError, "release gate log SHA-256 mismatch: lean_proofs"):
+            package_prerelease(REPO_ROOT, self.evidence, self.pin, self.output)
+        self.assertEqual(list(self.root.iterdir()), [self.evidence])
 
 
 class SharedHelpersTests(unittest.TestCase):
@@ -404,21 +488,9 @@ jobs:
         ):
             directory = pathlib.Path(tmp)
             path = directory / "manifest.json"
-            results: list[GateResult] = []
-            lean_logs = {
-                "lean_proofs": "\n".join(f"Lean proof verified: {name}" for name in proof_names()),
-                "postgres_trace": LEAN_TRACE_LOG,
-                "lean_runtime_trace": LEAN_RUNTIME_LOG,
-            }
-            for gate in sorted(RELEASE_GATES):
-                log = lean_logs.get(gate, f"executed {gate}\n").encode()
-                (directory / f"{gate}.log").write_bytes(log)
-                results.append({
-                    "gate_id": gate, "command": ["test"], "status": "passed",
-                    "summary": "exit 0", "log_sha256": sha256_hex(log),
-                })
-            manifest = build_evidence_manifest(REPO_ROOT, mode="nightly", gate_results=results)
-            atomic_write_json(path, manifest)
+            manifest = write_nightly_fixture(directory)
+            results = manifest["gate_results"]
+            lean_logs = NIGHTLY_LEAN_LOGS
             pin = sha256_hex(path.read_bytes())
             scope = manifest["lean_scope"]
             gaps = sorted(set(scope["required"]) - set(scope["verified"]))
