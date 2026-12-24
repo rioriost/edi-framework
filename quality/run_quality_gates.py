@@ -24,7 +24,7 @@ from quality.lean_gate import CAPACITY_CLAIM_TEST, LEAN_GATES, check_lean_log, e
 from quality.shared_helpers import atomic_write_json, loads_strict_json, sha256_hex
 
 FUZZ_NIGHTLY = "nightly-2026-05-01"
-TLC_SHA256 = "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7"
+TLC_SHA256 = "146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89"
 DUPLICATION_LIMIT_PERCENT = 3
 MUTATION_TARGET = (
     r"\b(record_ack|start_retry|request_resend|evaluate_capacity_benchmark"
