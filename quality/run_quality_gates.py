@@ -118,7 +118,7 @@ def mutation_report(output: Path) -> tuple[bool, str]:
 
 def formal_command(jar: Path, out: Path, config: str, module: str) -> list[str]:
     return [
-        "java", "-Xmx1g", "-cp", str(jar), "tlc2.TLC", "-workers", "2", "-noGenerateSpecTE",
+        "java", "-Xmx1g", "-cp", str(jar), "tlc2.TLC", "-workers", "2",
         "-metadir", str(out / (config + "-states")), "-config", f"spec/tla/{config}.cfg",
         f"spec/tla/{module}.tla",
     ]
