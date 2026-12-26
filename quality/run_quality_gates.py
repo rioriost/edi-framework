@@ -124,6 +124,15 @@ def formal_command(jar: Path, out: Path, config: str, module: str) -> list[str]:
     ]
 
 
+def is_expected_no_settlement_counterexample(code: int, text: str) -> bool:
+    if code != 13 or '"sending"' not in text:
+        return False
+    return (
+        "Temporal property AcceptedReachesOutcome was violated." in text
+        or "Error: Temporal properties were violated." in text
+    )
+
+
 def run(mode: str, output: Path, base: str) -> int:
     root = REPO_ROOT
     checkout_at_start = evidence_checkout(root)
@@ -143,7 +152,7 @@ def run(mode: str, output: Path, base: str) -> int:
                 summary = f"exit {code}"
                 if gate_id == "tlc_no_settlement":
                     text = log.read_text(encoding="utf-8")
-                    if code == 13 and "Temporal property AcceptedReachesOutcome was violated." in text and '"sending"' in text:
+                    if is_expected_no_settlement_counterexample(code, text):
                         status, summary = "passed", "expected liveness counterexample"
                 elif gate_id == "mutation" and code in {0, 2}:
                     passed, summary = mutation_report(output)

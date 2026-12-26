@@ -44,7 +44,10 @@ from quality.lean_gate import (  # noqa: E402
 )
 from quality.package_framework_prerelease import package_prerelease  # noqa: E402
 from quality.r12_wal_delta import summarize as summarize_wal  # noqa: E402
-from quality.run_quality_gates import duplication_report  # noqa: E402
+from quality.run_quality_gates import (  # noqa: E402
+    duplication_report,
+    is_expected_no_settlement_counterexample,
+)
 from quality.shared_helpers import (  # noqa: E402
     atomic_write_json,
     canonical_json_bytes,
@@ -574,6 +577,14 @@ jobs:
             missing = measure_lean_scope(REPO_ROOT, results, dirty=False)
             self.assertEqual(missing["required"], scope["required"])
             self.assertNotIn("capacity-qualification", missing["verified"])
+
+    def test_no_settlement_counterexample_accepts_supported_tlc_log_formats(self) -> None:
+        old_format = 'Temporal property AcceptedReachesOutcome was violated.\ntransport |-> "sending"'
+        new_format = 'Error: Temporal properties were violated.\ntransport |-> "sending"'
+        self.assertTrue(is_expected_no_settlement_counterexample(13, old_format))
+        self.assertTrue(is_expected_no_settlement_counterexample(13, new_format))
+        self.assertFalse(is_expected_no_settlement_counterexample(0, new_format))
+        self.assertFalse(is_expected_no_settlement_counterexample(13, '"settled"'))
 
     def test_invariant_evidence_requires_every_check_and_clean_provenance(self) -> None:
         results: list[GateResult] = [
